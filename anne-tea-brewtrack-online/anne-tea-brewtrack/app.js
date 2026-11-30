@@ -11,7 +11,14 @@ const USERS = {
   staff:  { pass: 'f981d29e764c7051b2e6dfa7a11e5801e471cf532f76d348aeafde1e2eb9af2c', role: 'staff',  name: 'Staff' }
 };
 
+const SESSION_TTL = 5 * 60 * 60 * 1000;
 let session = null;
+let sessionTimer;
+let sharedMode = false;
+let remoteAccounts = {};
+let remoteIdHashes = [];
+const isOwner = () => session?.role === 'owner';
+const canManage = () => isOwner() || session?.role === 'co_owner';
 let pendingGCash = null; // { total, ref, photo }
 let productPage = 1;
 const PRODUCT_PAGE_SIZE = 15;
@@ -122,21 +129,46 @@ function setLoginState(state) {
 
 function saveSession() {
   localStorage.setItem('at_session', JSON.stringify(session));
+  clearTimeout(sessionTimer);
+  sessionTimer = setTimeout(checkExpiry, Math.max(0, session.expires - Date.now()));
 }
 function loadSession() {
-  try {
-    const s = JSON.parse(localStorage.getItem('at_session'));
-    if (s && s.expires > Date.now()) {
-      session = s;
-      return true;
-    }
-  } catch (e) {}
-  return false;
+  const stored = lsGetJson('at_session', null);
+  if (!stored) return false;
+  if (!Number.isFinite(stored.issuedAt) || !Number.isFinite(stored.expires) ||
+      stored.expires > stored.issuedAt + SESSION_TTL || stored.expires <= Date.now()) {
+    localStorage.removeItem('at_session');
+    showLoginNotice('Session locked. Sign in again.');
+    return false;
+  }
+  session = stored;
+  clearTimeout(sessionTimer);
+  sessionTimer = setTimeout(checkExpiry, session.expires - Date.now());
+  return true;
 }
-function clearSession() {
-  session = null;
-  localStorage.removeItem('at_session');
+function showLoginNotice(text) {
+  const message = document.getElementById('loginError');
+  message.textContent = text;
+  message.hidden = false;
 }
+function checkExpiry() {
+  if (!session) return false;
+  const remaining = session.expires - Date.now();
+  if (remaining <= 0) {
+    endSession('Session locked after 5 hours. Sign in again.');
+    return false;
+  }
+  clearTimeout(sessionTimer);
+  sessionTimer = setTimeout(checkExpiry, remaining);
+  return true;
+}
+document.addEventListener('visibilitychange', checkExpiry);
+window.addEventListener('focus', checkExpiry);
+window.addEventListener('storage', event => {
+  if (session && event.key === 'at_session' && lsGetJson('at_session', null)?.token !== session.token) {
+    endSession('Session ended in another tab. Sign in again.', false);
+  }
+});
 
 function togglePassword() {
   const input = document.getElementById('password');
@@ -163,40 +195,77 @@ async function doLogin(e) {
 
   const user = document.getElementById('username').value.trim().toLowerCase();
   const pass = document.getElementById('password').value;
-  const hash = await sha256(pass);
-  const account = USERS[user];
-
-  await new Promise(r => setTimeout(r, 350));
-
-  if (!account || account.pass !== hash) {
-    err.textContent = 'Invalid username or password';
-    err.hidden = false;
+  try {
+    const hash = await sha256(pass);
+    if (await serverReady) {
+      await signInShared(user, { passwordHash: hash });
+    } else {
+      const account = USERS[user];
+      if (!account || account.pass !== hash) throw new Error('Invalid username or password');
+      await startSession(user, account);
+    }
+  } catch (error) {
+    showLoginNotice(error.message || 'Sign-in failed. Please try again.');
+  } finally {
     btn.disabled = false;
     btn.textContent = 'Sign In';
-    return false;
   }
-
-  startSession(user, account);
   return false;
 }
 
-// Shared by password sign-in and face sign-in
-function startSession(user, account) {
+async function startSession(user, account, serverLogin) {
+  const issuedAt = Date.now();
   session = {
-    username: user,
-    role: account.role,
-    name: account.name,
-    token: crypto.randomUUID ? crypto.randomUUID() : (Math.random().toString(36).slice(2) + Date.now().toString(36)),
-    expires: Date.now() + 8 * 60 * 60 * 1000
+    username: user, role: account.role, name: account.name, issuedAt, shared: !!serverLogin,
+    token: serverLogin?.token || crypto.randomUUID?.() || Math.random().toString(36).slice(2),
+    expires: Math.min(serverLogin?.expires || Infinity, issuedAt + SESSION_TTL)
   };
   saveSession();
-  toast('Welcome, ' + (account.name || user), 'ok', { duration: 3000 });
+  if (serverLogin) {
+    const active = session;
+    remoteAccounts = { [user]: account };
+    rememberFaceDevice(user, account, serverLogin.deviceKey);
+    await pullSharedState();
+    if (session !== active) return;
+  }
   enterApp();
+  toast('Welcome, ' + account.name, 'ok');
 }
 
 function doLogout() {
   if (order.length && !confirm('There is an open order. Logout anyway?')) return;
-  clearSession();
+  endSession();
+}
+
+function endSession(notice, removeStored = true) {
+  if (removeStored && session?.shared) {
+    fetch(API_BASE + '/api/session/logout', {
+      method: 'POST', headers: { Authorization: 'Bearer ' + session.token }, keepalive: true
+    }).catch(() => {});
+  }
+  clearTimeout(sessionTimer);
+  session = null;
+  remoteAccounts = {};
+  remoteIdHashes = [];
+  if (removeStored) localStorage.removeItem('at_session');
+  if (sharedMode) localStorage.removeItem('at_verifications');
+  closeAllModals();
+  window.FaceAuth?.cancel();
+  document.getElementById('photoLightbox')?.remove();
+  document.getElementById('toastWrap')?.replaceChildren();
+  document.getElementById('accountsTable')?.replaceChildren();
+  document.getElementById('verifTable')?.replaceChildren();
+  const restock = document.getElementById('restockForm');
+  restock.reset();
+  restock._picker?.clear();
+  restock._adjustment = null;
+  document.getElementById('restockExpiry')._filledFor = null;
+  document.getElementById('restockMsg').hidden = true;
+  ['lowStockBanner', 'expiryBanner', 'outStockBanner'].forEach(id => {
+    const banner = document.getElementById(id);
+    if (banner) banner.hidden = true;
+  });
+  layoutBanners();
   order = [];
   pendingGCash = null;
   if (typeof clearUndo === 'function') clearUndo();
@@ -209,7 +278,8 @@ function doLogout() {
   document.getElementById('password').value = '';
   const lb = document.getElementById('loginBtn'); if (lb) { lb.disabled = false; lb.textContent = 'Sign In'; }
   const le = document.getElementById('loginError'); if (le) le.hidden = true;
-  toast('Logged out', 'info');
+  if (notice) showLoginNotice(notice);
+  else toast('Logged out', 'info');
 }
 
 function enterApp() {
@@ -217,9 +287,7 @@ function enterApp() {
   document.getElementById('posScreen').classList.add('active');
   const roleLabel = { owner: 'Owner', co_owner: 'Co-owner', staff: 'Staff' };
   document.getElementById('displayRole').textContent = roleLabel[session.role] || session.role;
-  const isOwner = session.role === 'owner' || session.role === 'co_owner';
-  const dashBtn = document.getElementById('btnDashboard');
-  if (dashBtn) dashBtn.hidden = !isOwner;
+  document.querySelectorAll('[data-dashboard-btn]').forEach(button => { button.hidden = !canManage(); });
   // Manage is available to all roles (staff = restock only)
   renderCategories();
   renderProducts();
@@ -480,10 +548,14 @@ function clearOrder() {
 
 // ---------- PAYMENT + INVENTORY RULES ----------
 function logStockChange(ingredient, change, reason, notes, extra) {
-  if (typeof stockLogs === 'undefined') return;
-  extra = extra || {};
-  const after = inventory[ingredient];
-  const log = {
+  const log = makeStockLog(ingredient, change, reason, notes, inventory[ingredient], extra);
+  stockLogs = [log, ...stockLogs].slice(0, 500);
+  stockLogsPending.add(String(log.id));
+  stockLogsChanged();
+}
+
+function makeStockLog(ingredient, change, reason, notes, after, extra = {}) {
+  return {
     id: Date.now() + Math.random(),
     ingredient,
     change: +Number(change).toFixed(2),
@@ -495,15 +567,11 @@ function logStockChange(ingredient, change, reason, notes, extra) {
     user: (session && (session.username || session.name)) || 'system',
     time: new Date().toISOString()
   };
-  if (session) log.user = session.username || session.name || 'user';
-  stockLogs.unshift(log);
-  if (stockLogs.length > 500) stockLogs.length = 500;
-  stockLogsPending.add(String(log.id));   // stays marked until the server confirms it has it
-  stockLogsChanged();
 }
 
 
 function completeSale(method, extra) {
+  if (!checkExpiry()) return;
   extra = extra || {};
   const _short = shortagesFor(orderLines());   // stock may have changed since the items were added
   if (_short.length) { pendingGCash = null; closeAllModals(); toast(shortageText(_short) + '. Sale not completed.', 'err'); return; }
@@ -533,7 +601,11 @@ function completeSale(method, extra) {
   const all = getSalesList();
   all.push(sale);
   setSalesList(all);
-  pushSaleToServer(sale);
+  const sync = pushSaleToServer(sale);
+  if (sharedMode) {
+    saleWrites.set(sale.id, sync);
+    sync.finally(() => saleWrites.delete(sale.id));
+  }
 
   // Close payment modals only — do NOT close receipt
   ['cashModal', 'gcashModal', 'sizeModal'].forEach(id => {
@@ -543,7 +615,7 @@ function completeSale(method, extra) {
 
   order = [];
   renderOrder();
-  toast('Sale completed · ' + sale.order_no + ' · ' + method + ' · ₱' + total.toFixed(2), 'ok', { label: 'Undo sale', action: () => voidSale(sale.id, { reopen: true }) });
+  toast('Sale completed · ' + sale.order_no + ' · ' + method + ' · ₱' + total.toFixed(2), 'ok', isOwner() ? { label: 'Undo sale', action: () => voidSale(sale.id, { reopen: true }) } : undefined);
   checkLowStockNotify();
 
   // Always show dual receipt right after payment
@@ -840,9 +912,10 @@ function openReports() {
 
 // ---------- OWNER DASHBOARD ----------
 function openDashboard() {
-  if (session.role !== 'owner' && session.role !== 'co_owner') return;
+  if (!canManage()) return;
   document.getElementById('posScreen').classList.remove('active');
   document.getElementById('todayScreen')?.classList.remove('active');
+  document.getElementById('mgmtScreen').classList.remove('active');
   document.getElementById('dashScreen').classList.add('active');
   buildDashboard();
 }
@@ -874,7 +947,7 @@ function buildDashboard() {
   const ranked = Object.entries(tally).sort((a, b) => b[1] - a[1]).slice(0, 6);
   document.getElementById('bestSellers').innerHTML = ranked.length
     ? ranked.map(([name, qty], i) =>
-        `<div class="best-item"><div class="best-top"><span><span class="best-rank">${i + 1}</span>${name}</span><span class="best-qty">${qty} sold</span></div><div class="best-bar"><i style="width:${Math.max(6, Math.round(qty / ranked[0][1] * 100))}%"></i></div></div>`
+        `<div class="best-item"><div class="best-top"><span><span class="best-rank">${i + 1}</span>${escH(name)}</span><span class="best-qty">${qty} sold</span></div><div class="best-bar"><i style="width:${Math.max(6, Math.round(qty / ranked[0][1] * 100))}%"></i></div></div>`
       ).join('')
     : '<p style="color:var(--muted);font-size:0.9rem">No sales yet today</p>';
 
@@ -883,7 +956,7 @@ function buildDashboard() {
   let table = '<table><thead><tr><th>Time</th><th>Order</th><th>TIN</th><th>Cashier</th><th>Method</th><th>Total</th></tr></thead><tbody>';
   recent.forEach(s => {
     const t = new Date(s.time).toLocaleTimeString('en-PH', { hour: '2-digit', minute: '2-digit' });
-    table += `<tr><td>${t}</td><td>${s.order_no || '—'}</td><td style="font-size:0.75rem;font-family:monospace">${s.tin || '—'}</td><td>${s.roleLabel || s.name || s.user || '—'}</td><td>${methodPill(s.method)}</td><td>₱${Number(s.total).toFixed(2)}</td></tr>`;
+    table += `<tr><td>${t}</td><td>${escH(s.order_no || '—')}</td><td style="font-size:0.75rem;font-family:monospace">${escH(s.tin || '—')}</td><td>${escH(s.roleLabel || s.name || s.user || '—')}</td><td>${methodPill(s.method)}</td><td>₱${Number(s.total).toFixed(2)}</td></tr>`;
   });
   table += '</tbody></table>';
   document.getElementById('recentSales').innerHTML = recent.length ? table : '<div class="empty-block"><span class="empty-ico">🧾</span>No transactions yet</div>';
@@ -929,10 +1002,15 @@ function closeAllModals() {
 }
 
 // ---------- BOOT ----------
-document.addEventListener('DOMContentLoaded', () => {
-  if (loadSession()) {
-    enterApp();
+document.addEventListener('DOMContentLoaded', async () => {
+  if (!loadSession()) return;
+  const active = session;
+  if ((await serverReady) !== session?.shared) {
+    if (session === active) endSession('Sign in again to use this version.');
+    return;
   }
+  if (session.shared) await pullSharedState();
+  if (session === active) enterApp();
 });
 
 // ============================================================
@@ -999,35 +1077,41 @@ function mergeServerStockLogs(serverLogs, serverRemoved) {
 }
 
 function openManagement() {
+  if (!checkExpiry()) return;
   document.getElementById('posScreen').classList.remove('active');
   document.getElementById('dashScreen').classList.remove('active');
   document.getElementById('mgmtScreen').classList.add('active');
   const c3 = document.getElementById('clock3');
   if (c3) c3.textContent = document.getElementById('clock').textContent;
 
-  const isOwner = session.role === 'owner' || session.role === 'co_owner';
-  // Staff only sees Restock + Stock History
   document.querySelectorAll('.mgmt-tab').forEach(tab => {
-    const ownerOnly = tab.getAttribute('data-owner-only') === '1';
-    tab.style.display = (ownerOnly && !isOwner) ? 'none' : '';
+    tab.hidden = !canOpenManagementTab(tab);
+    tab.style.display = tab.hidden ? 'none' : '';
   });
 
   // Default tab: restock for staff, keep products for owner
   let defaultTab = document.querySelector('.mgmt-tab[data-tab="restock"]');
-  if (isOwner) {
+  if (canManage()) {
     defaultTab = document.querySelector('.mgmt-tab[data-tab="products"]') || defaultTab;
   }
   if (defaultTab) switchMgmtTab(defaultTab);
   fillRestockSelect();
   renderHistory();
-  if (isOwner) {
+  if (canManage()) {
     renderProductTable();
     renderRecipes();
   }
 }
 
 
+function canOpenManagementTab(tab) {
+  if (!session) return false;
+  if (tab.dataset.tab === 'accounts') return isOwner();
+  return tab.dataset.ownerOnly !== '1' || canManage();
+}
+
 function switchMgmtTab(btn) {
+  if (!canOpenManagementTab(btn)) return;
   document.querySelectorAll('.mgmt-tab').forEach(t => t.classList.remove('active'));
   document.querySelectorAll('.mgmt-panel').forEach(p => p.classList.remove('active'));
   btn.classList.add('active');
@@ -1109,18 +1193,18 @@ function renderHistory() {
       .replace(/\s*·\s*\[photo attached\]/gi, '')
       .trim() || '—';
     const photoCell = l.photo
-      ? `<img class="hist-thumb" src="${l.photo}" alt="proof" title="Click to view" onclick="openPhotoLightbox(this.src)" />`
+      ? `<img class="hist-thumb" src="${escH(l.photo)}" alt="proof" title="Click to view" onclick="openPhotoLightbox(this.src)" />`
       : '—';
     html += `<tr>
       <td>${t}</td>
-      <td>${l.ingredient}</td>
-      <td style="color:${l.change > 0 ? '#7dcea0' : '#ff8a8a'};font-weight:600">${sign}${l.change}</td>
-      <td>${bal}</td>
-      <td>${reasonLabel}</td>
-      <td style="font-size:0.8rem">${exp}</td>
-      <td style="font-size:0.8rem;max-width:140px">${notesClean}</td>
+      <td>${escH(l.ingredient)}</td>
+      <td style="color:${l.change > 0 ? '#7dcea0' : '#ff8a8a'};font-weight:600">${sign}${escH(l.change)}</td>
+      <td>${escH(bal)}</td>
+      <td>${escH(reasonLabel)}</td>
+      <td style="font-size:0.8rem">${escH(exp)}</td>
+      <td style="font-size:0.8rem;max-width:140px">${escH(notesClean)}</td>
       <td>${photoCell}</td>
-      <td>${l.user}</td>
+      <td>${escH(l.user)}</td>
     </tr>`;
   });
   html += '</tbody></table>';
@@ -1265,6 +1349,7 @@ function defaultAccounts() {
 }
 
 function loadAccounts() {
+  if (sharedMode) return structuredClone(remoteAccounts);
   let accounts = null;
   try {
     const raw = localStorage.getItem('at_accounts');
@@ -1284,17 +1369,6 @@ function loadAccounts() {
     }
   });
 
-  // Ensure default demo accounts always exist + have Gmail
-  const defaults = defaultAccounts();
-  ['owner', 'coowner', 'staff'].forEach(u => {
-    if (!accounts[u]) {
-      accounts[u] = defaults[u];
-      changed = true;
-    } else if (!accounts[u].email) {
-      accounts[u].email = defaults[u].email;
-      changed = true;
-    }
-  });
   // v9: the owner account's Gmail moved from the old placeholder to the real one
   if (accounts.owner && (!accounts.owner.email || accounts.owner.email === 'owner.annetea@gmail.com')) {
     accounts.owner.email = OWNER_EMAIL;
@@ -1310,17 +1384,44 @@ function loadAccounts() {
   return accounts;
 }
 
-function saveAccounts(accounts) {
+async function saveAccounts(accounts, user, extra = {}) {
+  if (!checkExpiry() || (!isOwner() && session.username !== user)) return false;
+  if (sharedMode) {
+    const active = session;
+    const account = accounts[user];
+    try {
+      const result = await sharedWrite('/api/accounts/' + encodeURIComponent(user),
+        { account, ...extra }, account ? 'POST' : 'DELETE');
+      if (session !== active) return false;
+      if (account) remoteAccounts[user] = result.account;
+      else delete remoteAccounts[user];
+      if (user === session.username) rememberFaceDevice(user, result.account);
+      return true;
+    } catch (error) {
+      toast(error.message, 'err');
+      return false;
+    }
+  }
   localStorage.setItem('at_accounts', JSON.stringify(accounts));
   Object.keys(USERS).forEach(k => delete USERS[k]);
   Object.assign(USERS, accounts);
-  if (typeof sharedMode !== 'undefined' && sharedMode && typeof pushFullState === 'function') pushFullState();  // keep the shared server in step (otherwise the next sync undoes the change)
+  return true;
+}
+
+async function verifyPassword(hash) {
+  if (!checkExpiry()) return false;
+  if (!sharedMode) return loadAccounts()[session.username]?.pass === hash;
+  try {
+    await sharedWrite('/api/session/password', { passwordHash: hash });
+    return true;
+  } catch (error) { return false; }
 }
 
 // Load accounts on boot (before login)
 loadAccounts();
 
 function renderAccountsTable() {
+  if (!isOwner()) return;
   const accounts = loadAccounts();
   const el = document.getElementById('accountsTable');
   if (!el) return;
@@ -1329,16 +1430,16 @@ function renderAccountsTable() {
     const roleLabel = { owner: 'Owner', co_owner: 'Co-owner', staff: 'Staff' }[info.role] || info.role;
     const canDelete = user !== 'owner' && user !== session.username;
     html += `<tr>
-      <td>${user}</td>
-      <td>${roleLabel}</td>
-      <td style="font-size:0.8rem">${info.email || '—'}</td>
+      <td>${escH(user)}</td>
+      <td>${escH(roleLabel)}</td>
+      <td style="font-size:0.8rem">${escH(info.email || '—')}</td>
       <td>${info.idVerified ? '<span class="pill-status ok" title="' + (info.verificationId || '') + '">✓ Verified</span>' : '<span class="pill-status">' + (info.idDeletedAt ? 'ID deleted' : 'Not verified') + '</span>'}</td>
       <td>${info.faceLogin ? '<span class="pill-status ok">On</span>' : '<span class="pill-status">Off</span>'}</td>
       <td>
-        <button class="link-btn" onclick="showAccountForm('${user}')">Edit</button>
-        ${info.idVerified && session.role === 'owner' ? `<button class="link-btn" onclick="ownerDeleteId('${user}')">Delete ID</button>` : ''}
-        ${!info.idVerified ? `<button class="link-btn" onclick="openIdentityVerification('${user}')">Verify ID</button>` : ''}
-        ${canDelete ? `<button class="link-btn" onclick="deleteAccount('${user}')">Delete</button>` : ''}
+        <button class="link-btn" onclick="showAccountForm('${escH(user)}')">Edit</button>
+        ${info.idVerified && session.role === 'owner' ? `<button class="link-btn" onclick="ownerDeleteId('${escH(user)}')">Delete ID</button>` : ''}
+        ${!info.idVerified ? `<button class="link-btn" onclick="openIdentityVerification('${escH(user)}')">Verify ID</button>` : ''}
+        ${canDelete ? `<button class="link-btn" onclick="deleteAccount('${escH(user)}')">Delete</button>` : ''}
       </td>
     </tr>`;
   });
@@ -1348,12 +1449,14 @@ function renderAccountsTable() {
 }
 
 function showAccountForm(editUser) {
+  if (!isOwner()) return;
   document.getElementById('acctError').hidden = true;
   document.getElementById('accountModalTitle').textContent = editUser ? 'Edit Account' : 'Add Account';
   document.getElementById('acctEditUser').value = editUser || '';
   if (editUser) {
     const accounts = loadAccounts();
     const a = accounts[editUser];
+    if (!a) return;
     document.getElementById('acctUsername').value = editUser;
     document.getElementById('acctUsername').disabled = true;
     document.getElementById('acctRole').value = a.role;
@@ -1373,93 +1476,52 @@ function showAccountForm(editUser) {
   document.getElementById('accountModal').classList.add('show');
 }
 
-async function saveAccount(e) {
-  e.preventDefault();
-  const err = document.getElementById('acctError');
-  err.hidden = true;
-  const editUser = document.getElementById('acctEditUser').value;
-  let user = document.getElementById('acctUsername').value.trim().toLowerCase();
-  const role = document.getElementById('acctRole').value;
-  const pass = document.getElementById('acctPassword').value;
-  const accounts = loadAccounts();
-
-  if (!editUser) {
-    // New accounts must go through ID + face verification (see idv.js)
-    err.textContent = 'New accounts require identity verification. Use “+ Add Account (verify ID)”.';
-    err.hidden = false;
-    return false;
+async function saveAccount(event) {
+  event.preventDefault();
+  if (!isOwner()) return false;
+  const active = session;
+  const byId = id => document.getElementById(id);
+  const error = byId('acctError');
+  const fail = message => { error.textContent = message; error.hidden = false; return false; };
+  error.hidden = true;
+  const user = byId('acctEditUser').value;
+  const role = byId('acctRole').value;
+  const email = byId('acctEmail').value.trim().toLowerCase();
+  const password = byId('acctPassword').value;
+  const accounts = loadAccounts(), account = accounts[user];
+  if (!account) return fail('Use Add Account to verify an ID and create a new account.');
+  if (!['owner', 'co_owner', 'staff'].includes(role)) return fail('Choose a valid role.');
+  if ((user === 'owner' || user === session.username) && role !== 'owner') return fail('This account must keep the Owner role.');
+  if (email && !isValidGmail(email)) return fail('Gmail must end with @gmail.com.');
+  if (password) {
+    const policy = validatePasswordPolicy(password);
+    if (policy) return fail(policy);
+    account.pass = await sha256(password);
   }
-  if (!editUser) {
-    if (!user || user.length < 2) {
-      err.textContent = 'Username is required.';
-      err.hidden = false;
-      return false;
-    }
-    if (accounts[user]) {
-      err.textContent = 'Username already exists.';
-      err.hidden = false;
-      return false;
-    }
-    const pol = validatePasswordPolicy(pass);
-    if (pol) {
-      err.textContent = pol;
-      err.hidden = false;
-      return false;
-    }
-    const email = document.getElementById('acctEmail').value.trim().toLowerCase();
-    if (email && !isValidGmail(email)) {
-      err.textContent = 'Gmail must end with @gmail.com';
-      err.hidden = false;
-      return false;
-    }
-    accounts[user] = {
-      pass: await sha256(pass),
-      role,
-      name: role === 'owner' ? 'Owner' : role === 'co_owner' ? 'Co-owner' : 'Staff',
-      email: email || ''
-    };
-  } else {
-    user = editUser;
-    accounts[user].role = role;
-    accounts[user].name = role === 'owner' ? 'Owner' : role === 'co_owner' ? 'Co-owner' : 'Staff';
-    const email = document.getElementById('acctEmail').value.trim().toLowerCase();
-    if (email && !isValidGmail(email)) {
-      err.textContent = 'Gmail must end with @gmail.com';
-      err.hidden = false;
-      return false;
-    }
-    accounts[user].email = email || accounts[user].email || '';
-    if (pass) {
-      const pol2 = validatePasswordPolicy(pass);
-      if (pol2) {
-        err.textContent = pol2;
-        err.hidden = false;
-        return false;
-      }
-      accounts[user].pass = await sha256(pass);
-    }
-  }
-  saveAccounts(accounts);
+  if (session !== active) return false;
+  account.role = role;
+  account.name = { owner: 'Owner', co_owner: 'Co-owner', staff: 'Staff' }[role];
+  account.email = email || account.email || '';
+  if (!await saveAccounts(accounts, user)) return fail('Could not save the account.');
   closeAllModals();
   renderAccountsTable();
   toast('Account saved', 'ok');
   return false;
 }
 
-function deleteAccount(user) {
-  if (user === 'owner') {
-    toast('Cannot delete the main owner account', 'err');
-    return;
-  }
-  if (!confirm('Delete account "' + user + '"?')) return;
-  const accounts = loadAccounts();
-  const removed = accounts[user];
+async function deleteAccount(user) {
+  if (!isOwner() || user === 'owner' || user === session.username) return;
+  const accounts = loadAccounts(), removed = accounts[user];
+  if (!removed || !confirm('Delete account "' + user + '"?')) return;
   delete accounts[user];
-  saveAccounts(accounts);
+  if (!await saveAccounts(accounts, user)) return;
   renderAccountsTable();
-  toast('Account “' + user + '” deleted', 'ok', { label: 'Undo', action: () => {
-    const acc = loadAccounts(); if (acc[user]) return;
-    acc[user] = removed; saveAccounts(acc); renderAccountsTable();
+  toast('Account deleted', 'ok', sharedMode ? undefined : { label: 'Undo', action: async () => {
+    if (!isOwner()) return;
+    const restored = loadAccounts();
+    if (restored[user]) return;
+    restored[user] = removed;
+    if (await saveAccounts(restored, user)) renderAccountsTable();
   } });
 }
 
@@ -1496,7 +1558,7 @@ function openSalesHistory() {
 }
 
 function methodPill(m) {
-  return `<span class="pill ${String(m).toLowerCase() === 'gcash' ? 'gcash' : 'cash'}">${m}</span>`;
+  return `<span class="pill ${String(m).toLowerCase() === 'gcash' ? 'gcash' : 'cash'}">${escH(m)}</span>`;
 }
 
 function renderSalesHistory() {
@@ -1524,7 +1586,7 @@ function renderSalesHistory() {
     <th>Time</th><th>Order</th><th>TIN</th><th>Method</th><th>Total</th><th>Ref / Cash given</th><th>Change</th><th>Proof</th><th>Cashier</th><th></th>
   </tr></thead><tbody>`;
 
-  const canVoid = session && (session.role === 'owner' || session.role === 'co_owner');
+  const canVoid = isOwner();
   sales.forEach((s) => {
     const t = new Date(s.time);
     const timeStr = t.toLocaleString('en-PH', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
@@ -1540,22 +1602,22 @@ function renderSalesHistory() {
     const orderNo = s.order_no || '—';
     const tinNo = s.tin || '—';
     const photoCell = s.payment_photo
-      ? `<img class="hist-thumb" src="${s.payment_photo}" alt="proof" onclick="viewPaymentPhoto('${s.id}')" title="View proof" />`
+      ? `<img class="hist-thumb" src="${escH(s.payment_photo)}" alt="proof" onclick="viewPaymentPhoto(${Number(s.id)})" title="View proof" />`
       : '—';
     const voidCell = s.voided
-      ? `<span class="pill low" title="Voided by ${s.voided.by || ''}">Voided</span>${canVoid ? ` <button type="button" class="link-btn" onclick="unvoidSale(${s.id})">Restore</button>` : ''}`
-      : (canVoid ? `<button type="button" class="link-btn" onclick="voidSale(${s.id})">Void</button>` : '');
+      ? `<span class="pill low" title="Voided by ${escH(s.voided.by || '')}">Voided</span>${canVoid ? ` <button type="button" class="link-btn" onclick="unvoidSale(${Number(s.id)})">Restore</button>` : ''}`
+      : (canVoid ? `<button type="button" class="link-btn" onclick="voidSale(${Number(s.id)})">Void</button>` : '');
     html += `<tr${s.voided ? ' class="sale-voided"' : ''}>
       <td>${timeStr}</td>
-      <td>${orderNo}</td>
-      <td style="font-family:monospace;font-size:0.78rem">${tinNo}</td>
+      <td>${escH(orderNo)}</td>
+      <td style="font-family:monospace;font-size:0.78rem">${escH(tinNo)}</td>
       <td>${methodPill(s.method)}</td>
       <td>₱${Number(s.total).toFixed(2)}</td>
-      <td style="font-family:monospace;font-size:0.82rem">${refOrCash}</td>
-      <td>${changeCell}</td>
+      <td style="font-family:monospace;font-size:0.82rem">${escH(refOrCash)}</td>
+      <td>${escH(changeCell)}</td>
       <td>${photoCell}</td>
-      <td>${cashier}</td>
-      <td style="white-space:nowrap"><button type="button" class="link-btn" onclick="viewSaleReceipt(${s.id})">Receipt</button> ${voidCell}</td>
+      <td>${escH(cashier)}</td>
+      <td style="white-space:nowrap"><button type="button" class="link-btn" onclick="viewSaleReceipt(${Number(s.id)})">Receipt</button> ${voidCell}</td>
     </tr>`;
   });
   html += '</tbody></table>';
@@ -1633,9 +1695,10 @@ function goToExpiringProducts(e) {
 let dashPeriod = 'day';
 
 function openDashboard() {
-  if (session.role !== 'owner' && session.role !== 'co_owner') return;
+  if (!canManage()) return;
   document.getElementById('posScreen').classList.remove('active');
   document.getElementById('todayScreen')?.classList.remove('active');
+  document.getElementById('mgmtScreen').classList.remove('active');
   document.getElementById('dashScreen').classList.add('active');
   buildDashboard();
 }
@@ -1711,7 +1774,7 @@ function buildDashboard() {
   const ranked = Object.entries(tally).sort((a, b) => b[1] - a[1]).slice(0, 6);
   document.getElementById('bestSellers').innerHTML = ranked.length
     ? ranked.map(([name, qty], i) =>
-        `<div class="best-item"><div class="best-top"><span><span class="best-rank">${i + 1}</span>${name}</span><span class="best-qty">${qty} sold</span></div><div class="best-bar"><i style="width:${Math.max(6, Math.round(qty / ranked[0][1] * 100))}%"></i></div></div>`
+        `<div class="best-item"><div class="best-top"><span><span class="best-rank">${i + 1}</span>${escH(name)}</span><span class="best-qty">${qty} sold</span></div><div class="best-bar"><i style="width:${Math.max(6, Math.round(qty / ranked[0][1] * 100))}%"></i></div></div>`
       ).join('')
     : '<div class="empty-block"><span class="empty-ico">📈</span>No sales in this period</div>';
 
@@ -1719,7 +1782,7 @@ function buildDashboard() {
   let table = '<table><thead><tr><th>Time</th><th>Order</th><th>TIN</th><th>Cashier</th><th>Method</th><th>Total</th></tr></thead><tbody>';
   recent.forEach(s => {
     const t = new Date(s.time).toLocaleString('en-PH', { month:'short', day:'numeric', hour: '2-digit', minute: '2-digit' });
-    table += `<tr><td>${t}</td><td>${s.order_no || '—'}</td><td style="font-size:0.75rem;font-family:monospace">${s.tin || '—'}</td><td>${s.roleLabel || s.user || '—'}</td><td>${methodPill(s.method)}</td><td>₱${Number(s.total).toFixed(2)}</td></tr>`;
+    table += `<tr><td>${t}</td><td>${escH(s.order_no || '—')}</td><td style="font-size:0.75rem;font-family:monospace">${escH(s.tin || '—')}</td><td>${escH(s.roleLabel || s.user || '—')}</td><td>${methodPill(s.method)}</td><td>₱${Number(s.total).toFixed(2)}</td></tr>`;
   });
   table += '</tbody></table>';
   document.getElementById('recentSales').innerHTML = recent.length ? table : '<div class="empty-block"><span class="empty-ico">🧾</span>No transactions yet</div>';
@@ -1785,6 +1848,7 @@ function buildDashboard() {
 }
 
 function openTodayPage() {
+  if (!checkExpiry()) return;
   document.getElementById('posScreen').classList.remove('active');
   document.getElementById('dashScreen')?.classList.remove('active');
   document.getElementById('mgmtScreen')?.classList.remove('active');
@@ -1828,19 +1892,19 @@ function buildTodayPage() {
       if (s.change != null) changeCell = '₱' + Number(s.change).toFixed(2);
     }
     const photoCell = s.payment_photo
-      ? `<img class="hist-thumb" src="${s.payment_photo}" alt="proof" onclick="viewPaymentPhoto('${s.id}')" title="View proof" />`
+      ? `<img class="hist-thumb" src="${escH(s.payment_photo)}" alt="proof" onclick="viewPaymentPhoto(${Number(s.id)})" title="View proof" />`
       : '—';
     html += `<tr>
       <td>${t}</td>
-      <td>${s.order_no || '—'}</td>
-      <td style="font-family:monospace;font-size:0.78rem">${s.tin || '—'}</td>
+      <td>${escH(s.order_no || '—')}</td>
+      <td style="font-family:monospace;font-size:0.78rem">${escH(s.tin || '—')}</td>
       <td>${methodPill(s.method)}</td>
       <td>₱${Number(s.total).toFixed(2)}</td>
-      <td style="font-family:monospace;font-size:0.82rem">${refOrCash}</td>
-      <td>${changeCell}</td>
+      <td style="font-family:monospace;font-size:0.82rem">${escH(refOrCash)}</td>
+      <td>${escH(changeCell)}</td>
       <td>${photoCell}</td>
-      <td>${s.roleLabel || s.user || '—'}</td>
-      <td><button type="button" class="link-btn" onclick="viewSaleReceipt(${s.id})">Receipt</button></td>
+      <td>${escH(s.roleLabel || s.user || '—')}</td>
+      <td><button type="button" class="link-btn" onclick="viewSaleReceipt(${Number(s.id)})">Receipt</button></td>
     </tr>`;
   });
   html += '</tbody></table>';
@@ -1853,7 +1917,49 @@ const API_BASE = (function() {
   if (location.protocol === 'file:') return '';
   return location.origin;
 })();
-let sharedMode = false;
+const serverReady = API_BASE ? fetch(API_BASE + '/api/health', { cache: 'no-store' })
+  .then(response => response.ok ? response.json() : null)
+  .then(data => sharedMode = data?.shared === true)
+  .catch(() => sharedMode = lsGetJson('at_session', null)?.shared === true) : Promise.resolve(false);
+
+const faceDeviceStorage = 'at_face_devices';
+const trustedFaceDevice = user => lsGetJson(faceDeviceStorage, {})[user];
+function rememberFaceDevice(user, account, deviceKey) {
+  const devices = lsGetJson(faceDeviceStorage, {});
+  const key = deviceKey || devices[user]?.key;
+  if (key && account?.faceLogin && account.faceTemplate) devices[user] = { key, faceTemplate: account.faceTemplate };
+  else delete devices[user];
+  localStorage.setItem(faceDeviceStorage, JSON.stringify(devices));
+}
+async function signInShared(user, credentials) {
+  const response = await fetch(API_BASE + '/api/session/login', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: user, ...credentials })
+  });
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error || 'Sign-in failed.');
+  await startSession(user, data.account, data);
+}
+
+async function sharedRequest(path, options = {}) {
+  if (!session?.shared || !checkExpiry()) throw new Error('Sign in again.');
+  const active = session;
+  const response = await fetch(API_BASE + path, {
+    ...options, headers: { ...options.headers, Authorization: 'Bearer ' + active.token }
+  });
+  if (response.status === 401 && session === active) endSession('Session ended. Sign in again.');
+  return response;
+}
+
+async function sharedWrite(path, data, method = 'POST') {
+  const response = await sharedRequest(path, {
+    method, headers: { 'Content-Type': 'application/json' },
+    body: method === 'DELETE' ? undefined : JSON.stringify(data)
+  });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error || 'Could not save this change.');
+  return result;
+}
 
 function getSalesList() {
   try { return JSON.parse(localStorage.getItem('at_sales') || '[]'); }
@@ -1872,20 +1978,15 @@ function setSalesList(list) {
 }
 
 async function pullSharedState() {
-  if (!API_BASE) {
-    sharedMode = false;
-    const el = document.getElementById('syncStatus');
-    if (el) el.textContent = 'Local mode only — open via http://PC-IP:5000 to sync devices';
-    return;
-  }
+  if (!sharedMode || !session?.shared) return;
+  const active = session;
   try {
-    const res = await fetch(API_BASE + '/api/state', { cache: 'no-store' });
-    if (!res.ok) throw new Error('no server');
+    const res = await sharedRequest('/api/state', { cache: 'no-store' });
+    if (!res.ok) return;
     const data = await res.json();
-    sharedMode = true;
-    if (!data.accounts || !data.catalog) pushFullState();   // first run: give the server the accounts so it can email reset codes
+    if (session !== active) return;
     const serverMenuOld = data.catalog && (data.catalog.v || 0) < CATALOG_VERSION;
-    if (serverMenuOld) {   // another device still has the old menu: this copy has the new recipe list, so send it
+    if (serverMenuOld && isOwner()) {   // another device still has the old menu: this copy has the new recipe list, so send it
       data.catalog = null;
       if (data.inventory && typeof migrateInventory === 'function') data.inventory = migrateInventory(data.inventory);
     }
@@ -1896,7 +1997,8 @@ async function pullSharedState() {
     if (Array.isArray(data.sales)) setSalesList(data.sales);
     if (data.inventory && typeof data.inventory === 'object') {
       inventory = data.inventory;
-      saveInventory();
+      localStorage.setItem('at_inventory', JSON.stringify(inventory));
+      renderProducts();
     }
     if (Array.isArray(data.stock_logs)) {
       if (mergeServerStockLogs(data.stock_logs, data.stock_logs_removed)) stockLogsChanged();
@@ -1911,26 +2013,28 @@ async function pullSharedState() {
     if (!serverMenuOld && data.ingredient_unit && typeof data.ingredient_unit === 'object') {
       localStorage.setItem('at_ingredient_unit', JSON.stringify(data.ingredient_unit));
     }
-    if (Array.isArray(data.verifications) && typeof idvMergeRemoteRecords === 'function') idvMergeRemoteRecords(data.verifications);
+    if (Array.isArray(data.verifications)) idvRecords.save(data.verifications);
+    remoteIdHashes = data.verified_id_hashes || [];
     if (data.accounts) {
-      localStorage.setItem('at_accounts', JSON.stringify(data.accounts));
-      Object.keys(USERS).forEach(k => delete USERS[k]);
-      Object.assign(USERS, data.accounts);
+      remoteAccounts = data.accounts;
+      rememberFaceDevice(session.username, remoteAccounts[session.username]);
     }
-    if (serverMenuOld) pushFullState();
+    if (canManage() && (!data.catalog || (serverMenuOld && isOwner()))) await pushFullState();
+    if (!data.inventory || (serverMenuOld && isOwner())) await pushInventoryToServer();
     const el = document.getElementById('syncStatus');
     if (el) el.textContent = '✓ Shared mode — devices on this server see the same data';
   } catch (e) {
-    sharedMode = false;
     const el = document.getElementById('syncStatus');
-    if (el) el.textContent = 'Local mode — start server.py for multi-device sync';
+    if (el) el.textContent = 'Could not refresh shared data';
   }
 }
 
+const saleWrites = new Map();
+let stockWrite = Promise.resolve();
 async function pushSaleToServer(sale) {
-  if (!API_BASE) return;
+  if (!sharedMode || !session) return;
   try {
-    await fetch(API_BASE + '/api/sales', {
+    await sharedRequest('/api/sales', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(sale)
@@ -1938,55 +2042,36 @@ async function pushSaleToServer(sale) {
   } catch (e) {}
 }
 
-async function pushInventoryToServer() {
-  if (!API_BASE || !sharedMode) return;
-  const logs = stockLogPayload();
-  try {
-    const res = await fetch(API_BASE + '/api/inventory', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        inventory,
-        ingredient_expiry: getIngredientExpiryMap(),
-        ingredient_min: typeof getMinMap === 'function' ? getMinMap() : {},
-        ingredient_unit: typeof getUnitMap === 'function' ? getUnitMap() : {},
-        stock_logs: logs.stock_logs,
-        stock_logs_removed: logs.stock_logs_removed
-      })
-    });
-    if (res.ok) stockLogsSynced(logs);
-  } catch (e) {}
+function pushInventoryToServer() {
+  if (!sharedMode || !session) return;
+  const active = session, logs = stockLogPayload();
+  const body = JSON.stringify({
+    inventory,
+    ingredient_expiry: getIngredientExpiryMap(),
+    ingredient_min: getMinMap(),
+    ingredient_unit: getUnitMap(),
+    stock_logs: logs.stock_logs,
+    stock_logs_removed: logs.stock_logs_removed
+  });
+  stockWrite = stockWrite.then(async () => {
+    if (session !== active) return;
+    try {
+      const response = await sharedRequest('/api/inventory', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body
+      });
+      if (response.ok && session === active) stockLogsSynced(logs);
+    } catch (error) {}
+  });
+  return stockWrite;
 }
 
 async function pushFullState() {
-  if (!API_BASE || !sharedMode) return;
-  const logs = stockLogPayload();
-  try {
-    const res = await fetch(API_BASE + '/api/state', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        sales: getSalesList(),
-        inventory,
-        stock_logs: logs.stock_logs,
-        stock_logs_removed: logs.stock_logs_removed,
-        accounts: JSON.parse(localStorage.getItem('at_accounts') || '{}'),
-        verifications: JSON.parse(localStorage.getItem('at_verifications') || '[]'),
-        catalog: typeof catalogSnapshot === 'function' ? catalogSnapshot() : null,
-        ingredient_expiry: getIngredientExpiryMap(),
-        ingredient_min: typeof getMinMap === 'function' ? getMinMap() : {},
-        ingredient_unit: typeof getUnitMap === 'function' ? getUnitMap() : {}
-      })
-    });
-    if (res.ok) stockLogsSynced(logs);
-  } catch (e) {}
+  if (!sharedMode || !canManage()) return;
+  try { await sharedWrite('/api/state', { catalog: catalogSnapshot() }); }
+  catch (error) { toast(error.message, 'err'); }
 }
 
-// Pull shared data on load
-pullSharedState();
-// Refresh sales every 15s when in shared mode
-setInterval(() => { if (sharedMode) pullSharedState(); }, 15000);
-
+setInterval(() => { if (session?.shared) pullSharedState(); }, 15000);
 
 // ---------- CHANGE OWN PASSWORD (admin / any logged-in user) ----------
 function openChangePassword() {
@@ -2004,6 +2089,7 @@ async function submitChangePassword() {
   const n1 = document.getElementById('chgPassNew').value;
   const n2 = document.getElementById('chgPassConfirm').value;
   if (!session) return;
+  const active = session;
   const accounts = loadAccounts();
   const me = accounts[session.username];
   if (!me) {
@@ -2012,7 +2098,7 @@ async function submitChangePassword() {
     return;
   }
   const curHash = await sha256(cur);
-  if (curHash !== me.pass) {
+  if (!await verifyPassword(curHash)) {
     err.textContent = 'Current password is incorrect.';
     err.hidden = false;
     return;
@@ -2030,7 +2116,7 @@ async function submitChangePassword() {
   }
   me.pass = await sha256(n1);
   accounts[session.username] = me;
-  saveAccounts(accounts);
+  if (session !== active || !await saveAccounts(accounts, active.username, { currentPasswordHash: curHash })) return;
   closeAllModals();
   toast('Password changed successfully', 'ok');
 }

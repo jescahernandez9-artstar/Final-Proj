@@ -97,7 +97,7 @@
       }
     });
   }
-  window.FaceAuth = { check: faceCheck };
+  window.FaceAuth = { check: faceCheck, cancel: () => $('faCancel')?.click() };
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && $('faModal') && $('faModal').classList.contains('show')) $('faCancel').click(); });
 
   // ------------------------------------------------------------------
@@ -116,19 +116,26 @@
     if (!user) return fail('Type your username first, then tap “Sign in with face recognition”.');
     const wait = lockLeft(user);
     if (wait > 0) return fail('Too many failed face attempts. Try again in ' + Math.ceil(wait / 1000) + ' seconds, or use your password.');
-    const acct = loadAccounts()[user];
-    if (!acct || !acct.faceLogin || !acct.faceTemplate) return fail('Face recognition is not turned on for this account. Please sign in with your password.');
-    const res = await window.FaceAuth.check({ title: 'Face recognition sign-in', subtitle: 'Signing in as ' + user, template: acct.faceTemplate });
+    const hosted = await serverReady;
+    const device = hosted ? trustedFaceDevice(user) : null;
+    const acct = hosted ? null : loadAccounts()[user];
+    const template = hosted ? device?.faceTemplate : acct?.faceLogin && acct.faceTemplate;
+    if (!template) return fail('Use your password first to set up face sign-in on this device.');
+    const res = await window.FaceAuth.check({ title: 'Face recognition sign-in', subtitle: 'Signing in as ' + user, template });
     if (res.cancelled) return;
     if (!res.ok) { addFail(user); return fail(res.reason || 'Face recognition failed.'); }
     clearFails(user);
-    startSession(user, acct);
+    try {
+      if (hosted) await signInShared(user, { deviceKey: device.key });
+      else await startSession(user, acct);
+    } catch (error) { fail(error.message || 'Use your password to sign in again.'); }
   };
 
   // ------------------------------------------------------------------
   // Delete a verified ID (erases ID details + face data, keeps an audit stub, turns face login off)
   // ------------------------------------------------------------------
-  function deleteVerifiedId(user, by, method) {
+  async function deleteVerifiedId(user, by, method) {
+    if (!isOwner()) return false;
     const accounts = loadAccounts(), a = accounts[user];
     if (!a || !a.idVerified) return false;
     const now = new Date().toISOString(), rid = a.verificationId;
@@ -138,19 +145,18 @@
       ocrConfidence: 0, faceDistance: null, faceAttempts: 0, editedFields: [], manualCaptureSteps: [],
       reasons: ['Verified ID and face data deleted'], verifiedBy: r.verifiedBy, deletedAt: now, deletedBy: by, deleteMethod: method
     });
-    window.idvRecords.save(list);
     a.idVerified = false; a.verificationId = ''; a.faceLogin = false; a.idDeletedAt = now; a.idDeletedBy = by;
     delete a.faceTemplate; delete a.faceTemplateAt; delete a.fullName;
-    saveAccounts(accounts);
-    if (typeof pushFullState === 'function') pushFullState();
+    if (!await saveAccounts(accounts, user, { verification: list.find(record => record.id === rid) })) return false;
+    window.idvRecords.save(list);
     return true;
   }
 
   // Owner: delete directly from Manage → Accounts
-  window.ownerDeleteId = function (user) {
+  window.ownerDeleteId = async function (user) {
     if (!session || session.role !== 'owner') return toast('Only the owner can delete a verified ID from Accounts.', 'err');
     if (!confirm('Delete the verified ID of “' + user + '”?\n\nThe ID details and saved face data are erased and face login is switched off. The account itself stays and can sign in with its password. This cannot be undone.')) return;
-    if (deleteVerifiedId(user, session.username, 'owner (Accounts)')) { renderAccountsTable(); toast('Verified ID deleted for ' + user, 'ok'); }
+    if (await deleteVerifiedId(user, session.username, 'owner (Accounts)')) { renderAccountsTable(); toast('Verified ID deleted for ' + user, 'ok'); }
   };
 
   // ------------------------------------------------------------------
@@ -177,34 +183,24 @@
         <div class="field" style="text-align:left;margin-top:8px"><label for="myIdPassSave">Password (to confirm the change)</label><input type="password" id="myIdPassSave" autocomplete="current-password" /></div>
         <button class="btn-sm" id="myIdSave">Save log-in method</button>`
         : '<p class="hint-text">No face data is saved for this account (it was verified before face login existed). Ask the owner to delete the ID, then verify again.</p>'}
-        <h4 class="idv-sub" style="margin-top:18px;color:var(--danger)">Delete my verified ID</h4>
-        <p class="hint-text">Erases your ID details and saved face data and switches face login off. ${hasFace ? 'To protect you, this needs your <b>password and a live face check</b>.' : 'Because no face data is saved, ask the owner to delete it from Accounts.'}</p>
-        ${hasFace ? `<div class="field" style="text-align:left"><label for="myIdPassDel">Password</label><input type="password" id="myIdPassDel" autocomplete="current-password" /></div>
-        <button class="btn-sm" id="myIdDelete" style="background:var(--danger)">Verify my face &amp; delete my ID</button>` : ''}`;
+        <p class="hint-text">The Owner can delete a verified ID from Accounts.</p>`;
     } else {
       h += `<p class="hint-text">${a.idDeletedAt ? 'Your verified ID was deleted on ' + esc(new Date(a.idDeletedAt).toLocaleString()) + '.' : 'This account has no verified ID.'} Face sign-in is off.</p>
         <button class="btn-sm" id="myIdVerify">Verify my identity</button>`;
     }
+    h += '<button type="button" class="btn-sm" id="myIdPassword">Change my password</button>';
     if (typeof notifSettingsHtml === 'function') h += notifSettingsHtml();
     body.innerHTML = h + '<p id="myIdMsg" class="error-msg" role="alert" hidden></p>';
     const on = (id, fn) => { const el = $(id); if (el) el.addEventListener('click', fn); };
     on('myIdVerify', () => { closeAllModals(); openIdentityVerification(session.username); });
+    on('myIdPassword', () => { closeAllModals(); openChangePassword(); });
     on('myIdSave', async () => {
+      const active = session;
+      if (!await verifyPassword(await sha256($('myIdPassSave').value))) return msg('Password is incorrect.');
+      if (session !== active || !$('myIdFace')) return;
       const accounts = loadAccounts(), me = accounts[session.username];
-      if (await sha256($('myIdPassSave').value) !== me.pass) return msg('Password is incorrect.');
-      me.faceLogin = $('myIdFace').checked; saveAccounts(accounts); if (typeof pushFullState === 'function') pushFullState();
-      toast(me.faceLogin ? 'Face recognition sign-in is ON' : 'Face recognition sign-in is OFF', 'ok'); renderMyId();
-    });
-    on('myIdDelete', async () => {
-      const accounts = loadAccounts(), me = accounts[session.username];
-      if (await sha256($('myIdPassDel').value) !== me.pass) return msg('Password is incorrect.');
-      msg('');
-      const res = await window.FaceAuth.check({ title: 'Confirm it is you', subtitle: 'Face check to delete your verified ID', template: me.faceTemplate });
-      if (res.cancelled) return;
-      if (!res.ok) { renderMyId(); return msg(res.reason || 'Face check failed. Your ID was NOT deleted.'); }
-      if (!confirm('Last step: permanently delete your verified ID and face data?')) return;
-      deleteVerifiedId(session.username, session.username, 'self (face + password)');
-      toast('Your verified ID was deleted', 'ok'); renderMyId();
+      me.faceLogin = $('myIdFace').checked;
+      if (await saveAccounts(accounts, session.username) && session === active) renderMyId();
     });
   }
 })();
@@ -228,7 +224,7 @@ function setLoginMethod(m) {
 function updateLoginMethodHint() {
   const h = document.getElementById('loginFaceHint'); if (!h) return;
   const user = (document.getElementById('username').value || '').trim().toLowerCase();
-  const a = user ? (loadAccounts()[user] || null) : null, faceOn = !!(a && a.faceLogin && a.faceTemplate);
+  const a = user && (sharedMode ? trustedFaceDevice(user) : loadAccounts()[user]), faceOn = !!(a?.faceTemplate && (sharedMode || a.faceLogin));
   let t = '';
   if (loginMethod === 'face') t = !user ? 'Type your username, then tap “Sign in with face recognition”. The camera checks your face against the face saved with your verified ID.'
     : a && !faceOn ? 'Face recognition is not turned on for “' + user + '”. Sign in with your password, then turn it on under My ID.' : '';

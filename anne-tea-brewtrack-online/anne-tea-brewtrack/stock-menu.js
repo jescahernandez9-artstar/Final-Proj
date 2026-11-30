@@ -281,7 +281,8 @@ function renderProductTable() {
     const n = Object.keys(p.recipe || {}).length, sh = shortagesFor([{ id: p.id, qty: 1 }]);
     const rec = !n ? '<span class="hint-text">no recipe</span>' : (sh.length ? '<span class="pill low">Out: ' + escH(sh[0].ing) + '</span>' : '<span class="pill ok">' + n + ' ingredient' + (n > 1 ? 's' : '') + '</span>');
     html += '<tr><td>' + (p.star ? '★ ' : '') + escH(p.name) + '</td><td>' + escH(catLabelOf(p.category)) + '</td><td>' + prices + '</td><td>' + rec + '</td>' +
-      '<td style="white-space:nowrap"><button class="link-btn" onclick="editProduct(\'' + escH(p.id) + '\')">Edit</button><button class="link-btn" onclick="deleteProduct(\'' + escH(p.id) + '\')">Delete</button></td></tr>';
+      '<td style="white-space:nowrap"><button class="link-btn" onclick="editProduct(\'' + escH(p.id) + '\')">Edit</button>' +
+      (isOwner() ? '<button class="link-btn" onclick="deleteProduct(\'' + escH(p.id) + '\')">Delete</button>' : '') + '</td></tr>';
   });
   if (!pageItems.length) html += '<tr><td colspan="5" style="text-align:center;color:var(--muted)">No products found</td></tr>';
   byId('productTable').innerHTML = html + '</tbody></table>';
@@ -320,6 +321,7 @@ function fmtRecipeQty(v, ing) {
 }
 
 function showProductForm(id) {
+  if (!canManage()) return;
   ensureIngList();
   byId('prodId').value = id || '';
   byId('productModalTitle').textContent = id ? 'Edit Product' : 'Add Product';
@@ -345,6 +347,7 @@ function clearProductForm() {
 
 function saveProduct(e) {
   e.preventDefault();
+  if (!canManage()) return false;
   const err = byId('prodError'), bad = (m) => { err.textContent = m; err.hidden = false; return false; };
   err.hidden = true;
   const editId = byId('prodId').value, name = cleanName(byId('prodName').value), cat = byId('prodCat').value;
@@ -384,6 +387,9 @@ function saveProduct(e) {
   }
   const star = byId('prodStar').checked;
   const old = editId ? findProduct(editId) : null;
+  if (!isOwner() && old && hasRecipe(old) && !hasRecipe({ recipe, options })) {
+    return bad('Only the Owner can delete an entire recipe.');
+  }
   const before = old ? JSON.parse(JSON.stringify(MENU[old.category].find((p) => p.id === editId))) : null, beforeIdx = old ? MENU[old.category].findIndex((p) => p.id === editId) : -1;
   const id = editId || ('p_' + Date.now().toString(36));
   const rec = { id, name, prices, star, expires: old ? (old.expires || null) : null, recipe };
@@ -402,11 +408,16 @@ function saveProduct(e) {
 }
 
 function deleteProduct(id) {
+  if (!isOwner()) return;
   const p = findProduct(id); if (!p) { toast('Product not found', 'err'); return; }
   if (!confirm('Delete product “' + p.name + '”?')) return;
   const list = MENU[p.category], idx = list.findIndex((x) => x.id === id), removed = list.splice(idx, 1)[0];
   saveCatalog(); renderProductTable(); renderProducts(); renderRecipes();
   toast('“' + p.name + '” deleted', 'ok', { label: 'Undo', action: () => { (MENU[p.category] = MENU[p.category] || []).splice(idx, 0, removed); saveCatalog(); renderProductTable(); renderProducts(); renderRecipes(); } });
+}
+
+function hasRecipe(product) {
+  return Object.keys(product.recipe || {}).length > 0 || (product.options || []).length > 0;
 }
 
 function renderRecipes() {
@@ -565,7 +576,7 @@ function afterInventoryChange() {
 // RESTOCK / MANUAL ADJUSTMENT
 //   Two boxes, like the original form: Add quantity and Remove quantity (net change = add − remove)
 //   Delivery            → expiration date REQUIRED
-//   Manual adjustment   → expiration date REQUIRED · note REQUIRED
+//   Manual adjustment   → expiration date and proof photo required
 //   Waste / spoilage    → remove only · NO expiration date
 // =====================================================================
 function restockMode() {
@@ -585,9 +596,9 @@ function updateRestockUi() {
   { const ex = byId('restockExpiry'), mn = dir === 'add' ? todayStr() : '';   // only touch the attributes when they really change, otherwise the browser resets the date field while typing
     if (ex.required !== needExp) ex.required = needExp; if ((ex.getAttribute('min') || '') !== mn) { if (mn) ex.min = mn; else ex.removeAttribute('min'); } }
   byId('restockExpStar').hidden = !needExp;
-  byId('restockNotes').required = reason === 'adjustment';
-  byId('restockNotesStar').hidden = reason !== 'adjustment';
-  byId('restockHelp').textContent = { restock: 'Stock received from a supplier. Put the amount in Add quantity (use Remove for items sent back).', adjustment: 'Correct the count by hand: fill Add or Remove (or both). Please write why in the note.', waste: 'Spoiled, spilled or thrown away. Use the Remove quantity box.' }[reason];
+  byId('restockPhotoStar').hidden = reason === 'waste';
+  byId('restockPhotoOptional').hidden = reason !== 'waste';
+  byId('restockHelp').textContent = { restock: 'Stock received from a supplier. Put the amount in Add quantity (use Remove for items sent back).', adjustment: 'Correct the count by hand: fill Add or Remove (or both).', waste: 'Spoiled, spilled or thrown away. Use the Remove quantity box.' }[reason];
   const typed = cleanName(byId('restockItem').value), real = resolveIngredient(typed);
   const cur = byId('restockCurrent'), prev = byId('restockPreview');
   if (!typed) { cur.textContent = ''; prev.textContent = ''; return; }
@@ -618,12 +629,14 @@ function fillRestockSelect() {
 function clearRestockForm() {
   const f = byId('restockForm'); f.reset(); byId('restockExpiry')._filledFor = null;
   if (f._picker) f._picker.clear();
+  f._adjustment = null;
   const m = byId('restockMsg'); m.hidden = true; m.textContent = '';
   updateRestockUi(); byId('restockItem').focus();
 }
 
 async function submitRestock(e) {
   e.preventDefault();
+  if (!checkExpiry()) return false;
   const msg = byId('restockMsg'), fail = (t) => { msg.textContent = t; msg.className = 'msg err'; msg.hidden = false; return false; };
   const typed = cleanName(byId('restockItem').value), item = resolveIngredient(typed);
   if (!typed) return fail('Type or pick an ingredient.');
@@ -636,13 +649,57 @@ async function submitRestock(e) {
   if (delta < 0 && -delta > inventory[item] + 1e-9) return fail('Only ' + inventory[item] + ' of “' + item + '” in stock — you cannot remove ' + (-delta) + '.');
   if (reason !== 'waste' && !expiry) return fail('Expiration date is required for ' + (reason === 'restock' ? 'a delivery.' : 'a manual adjustment.'));
   if (dir === 'add' && expiry && expiry < todayStr()) return fail('That expiration date has already passed.');
-  if (reason === 'adjustment' && !notes) return fail('Please write a note explaining the manual adjustment.');
   const f = byId('restockForm'), photo = f._picker ? f._picker.get() : null;
+  if (reason !== 'waste' && !photo) return fail('Attach a proof photo using Choose file or Open camera.');
+  if (sharedMode) {
+    const active = session;
+    const save = f.querySelector('[type=submit]');
+    if (save.disabled) return false;
+    const data = { ingredient: item, change: delta, reason, notes, expiry: reason === 'waste' ? null : expiry, photo };
+    const key = JSON.stringify(data);
+    if (f._adjustment?.key !== key) {
+      f._adjustment = { key, id: crypto.randomUUID?.() || Date.now().toString(16) + Math.random().toString(16).slice(2) };
+    }
+    const path = '/api/inventory/adjustments/' + f._adjustment.id;
+    save.disabled = true;
+    try {
+      await finishStockWrites();
+      if (session !== active) return false;
+      const result = await sharedWrite(path, data);
+      await pullSharedState();
+      if (session !== active) return false;
+      clearRestockForm();
+      f._adjustment = null;
+      msg.textContent = item + ': ' + result.previous + ' → ' + result.balance;
+      msg.className = 'msg ok';
+      msg.hidden = false;
+      afterInventoryChange();
+      toast('Stock change saved', 'ok', { label: 'Undo', action: async () => {
+        try {
+          await finishStockWrites();
+          if (session !== active) return;
+          await sharedWrite(path, null, 'DELETE');
+          await pullSharedState();
+          if (session !== active) return;
+          afterInventoryChange();
+          renderHistory();
+        } catch (error) { toast(error.message, 'err'); }
+      } });
+    } catch (error) { if (session === active) return fail(error.message); }
+    finally { save.disabled = false; }
+    return false;
+  }
   const prev = inventory[item], prevExp = getIngredientExpiryMap()[item] || null;
-  inventory[item] = Math.max(0, fmtQty(prev + delta)); saveInventory();
+  const balance = Math.max(0, fmtQty(prev + delta));
+  const log = makeStockLog(item, delta, reason, notes, balance, { expiry: reason !== 'waste' ? expiry : null, photo });
+  const nextLogs = [log, ...stockLogs].slice(0, 500);
+  try { localStorage.setItem('at_stock_logs', JSON.stringify(nextLogs)); }
+  catch (error) { return fail('There is not enough device storage to save this stock change and photo.'); }
+  stockLogs = nextLogs;
+  inventory[item] = balance;
+  saveInventory();
   if (reason !== 'waste' && expiry) setIngredientExpiry(item, expiry);
-  logStockChange(item, delta, reason, notes, { expiry: reason !== 'waste' ? expiry : null, photo });
-  const logId = stockLogs[0] && stockLogs[0].id;
+  const logId = log.id;
   msg.textContent = item + ': ' + prev + ' → ' + inventory[item] + (dir === 'add' && expiry ? ' · expires ' + expiry : '');
   msg.className = 'msg ok'; msg.hidden = false;
   f.reset(); byId('restockExpiry')._filledFor = null; if (f._picker) f._picker.clear(); updateRestockUi();
@@ -661,18 +718,28 @@ async function submitRestock(e) {
 // PHOTO CAPTURE — choose a file OR open the camera (GCash proof, restock proof)
 // =====================================================================
 let _camStream = null;
-function stopCam() { if (_camStream) { _camStream.getTracks().forEach((t) => t.stop()); _camStream = null; } const v = byId('camVideo'); if (v) v.srcObject = null; }
-function scaleToJpeg(source, w, h) {
-  const max = 1024, s = Math.min(1, max / Math.max(w, h)), c = document.createElement('canvas');
+let cameraRequest = 0;
+function stopCam() { cameraRequest++; if (_camStream) { _camStream.getTracks().forEach((t) => t.stop()); _camStream = null; } const v = byId('camVideo'); if (v) v.srcObject = null; }
+function scaleToJpeg(source, w, h, max = 1024) {
+  const s = Math.min(1, max / Math.max(w, h)), c = document.createElement('canvas');
   c.width = Math.round(w * s); c.height = Math.round(h * s); c.getContext('2d').drawImage(source, 0, 0, c.width, c.height);
   return c.toDataURL('image/jpeg', 0.75);
 }
 // Phone/tablet camera app via <input capture>. Works even on http://192.168.x.x (where the browser blocks live camera access).
-function captureViaInput(done) {
+function captureViaInput(done, nativeFile = false) {
   const inp = document.createElement('input'); inp.type = 'file'; inp.accept = 'image/*'; inp.setAttribute('capture', 'environment');
   inp.style.display = 'none'; document.body.appendChild(inp);
-  inp.onchange = async () => { const f = inp.files && inp.files[0]; inp.remove(); if (!f) return;
-    try { done(await fileToJpeg(f)); } catch (er) { toast(er.message || 'Could not read the photo', 'err'); } };
+  inp.addEventListener('cancel', () => inp.remove());
+  const active = session;
+  inp.onchange = async () => {
+    const file = inp.files[0];
+    inp.remove();
+    if (!file || active !== session) return;
+    try {
+      const photo = nativeFile ? file : await fileToJpeg(file);
+      if (active === session) done(photo);
+    } catch (error) { toast(error.message || 'Could not read the photo', 'err'); }
+  };
   inp.click();
 }
 // Any picture (file or camera) is shrunk to a small JPEG so it fits in the browser's storage
@@ -687,25 +754,28 @@ function fileToJpeg(file) {
     img.src = url;
   });
 }
-function openCamera(done) {
+function openCamera(done, { max = 1024, nativeFile = false, title = 'Take a photo' } = {}) {
   // Live camera needs https / localhost / file://. Otherwise (e.g. tablet on http://192.168.x.x) open the device camera app instead.
-  if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { captureViaInput(done); return; }
+  if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { captureViaInput(done, nativeFile); return; }
   let m = byId('camModal');
   if (!m) {
     m = document.createElement('div'); m.id = 'camModal'; m.className = 'modal';
     m.innerHTML = '<div class="modal-box" style="max-width:520px"><h3>Take a photo</h3><div class="idv-cam"><video id="camVideo" autoplay playsinline muted></video></div><p id="camMsg" class="error-msg" hidden></p><div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn-primary" id="camShot">Capture</button><button type="button" class="btn-sm" id="camAlt">Use camera app</button><button type="button" class="modal-close" id="camCancel">Cancel</button></div></div>';
     document.body.appendChild(m);
   }
+  stopCam();
+  const request = cameraRequest;
+  m.querySelector('h3').textContent = title;
   const msg = byId('camMsg'); msg.hidden = true;
   const close = () => { stopCam(); m.classList.remove('show'); };
   byId('camCancel').onclick = close;
-  byId('camAlt').onclick = () => { close(); captureViaInput(done); };
-  byId('camShot').onclick = () => { const v = byId('camVideo'); if (!v.videoWidth) return; const url = scaleToJpeg(v, v.videoWidth, v.videoHeight); close(); done(url); };
+  byId('camAlt').onclick = () => { close(); captureViaInput(done, nativeFile); };
+  byId('camShot').onclick = () => { const v = byId('camVideo'); if (!v.videoWidth) return; const url = scaleToJpeg(v, v.videoWidth, v.videoHeight, max); close(); done(url); };
   byId('camShot').disabled = false;
   m.classList.add('show');
-  navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 } }, audio: false })
-    .then((st) => { _camStream = st; const v = byId('camVideo'); v.srcObject = st; v.play().catch(() => {}); })
-    .catch((er) => { msg.textContent = (er && er.name === 'NotAllowedError' ? 'Camera permission was denied.' : 'No camera could be opened here.') + ' Tap “Use camera app” or choose a file instead.'; msg.hidden = false; byId('camShot').disabled = true; });
+  navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: Math.max(1280, max) } }, audio: false })
+    .then((st) => { if (request !== cameraRequest) { st.getTracks().forEach(track => track.stop()); return; } _camStream = st; const v = byId('camVideo'); v.srcObject = st; v.play().catch(() => {}); })
+    .catch((er) => { if (request !== cameraRequest) return; msg.textContent = (er && er.name === 'NotAllowedError' ? 'Camera permission was denied.' : 'No camera could be opened here.') + ' Tap “Use camera app” or choose a file instead.'; msg.hidden = false; byId('camShot').disabled = true; });
 }
 
 function initPhotoPicker(rootId, onPhoto) {
@@ -983,19 +1053,42 @@ function refreshAfterSaleChange() {
   if (byId('dashScreen') && byId('dashScreen').classList.contains('active')) buildDashboard();
   if (typeof renderHistory === 'function') renderHistory();
 }
-function voidSale(id, opts) {
+function finishStockWrites() {
+  clearTimeout(_stockPushTimer);
+  if (stockLogsPending.size || stockLogsRemoved.size) pushInventoryToServer();
+  return stockWrite;
+}
+
+async function syncSaleStatus(sale, voided) {
+  const active = session;
+  try {
+    await saleWrites.get(sale.id);
+    await finishStockWrites();
+    if (session !== active) return false;
+    await sharedWrite('/api/sales/' + sale.id + '/status', { voided, usage: saleUsage(sale) });
+    await pullSharedState();
+    return session === active;
+  } catch (error) { toast(error.message, 'err'); return false; }
+}
+
+async function voidSale(id, opts) {
+  if (!isOwner()) return;
   opts = opts || {};
   const all = getSalesList(), sale = all.find((s) => String(s.id) === String(id));
   if (!sale) { toast('Sale not found', 'err'); return; }
   if (sale.voided) { toast((sale.order_no || 'Sale') + ' is already voided', 'info'); return; }
   if (!opts.reopen && !confirm('Void ' + (sale.order_no || 'this sale') + ' (₱' + Number(sale.total).toFixed(2) + ')? Its ingredients go back into stock and it is left out of the sales totals.')) return;
-  Object.entries(saleUsage(sale)).forEach(([ing, q]) => {
-    if (inventory[ing] === undefined) return;
-    inventory[ing] = fmtQty(inventory[ing] + q);
-    logStockChange(ing, q, 'void', (sale.order_no || 'Sale') + ' voided');
-  });
-  sale.voided = { by: session ? session.username : 'user', time: new Date().toISOString() };
-  setSalesList(all); saveInventory(); if (typeof pushFullState === 'function') pushFullState();
+  if (sharedMode) {
+    if (!await syncSaleStatus(sale, true)) return;
+  } else {
+    Object.entries(saleUsage(sale)).forEach(([ing, q]) => {
+      if (inventory[ing] === undefined) return;
+      inventory[ing] = fmtQty(inventory[ing] + q);
+      logStockChange(ing, q, 'void', (sale.order_no || 'Sale') + ' voided');
+    });
+    sale.voided = { by: session ? session.username : 'user', time: new Date().toISOString() };
+    setSalesList(all); saveInventory();
+  }
   if (opts.reopen) {          // "Undo sale" right after paying: put the items back on the ticket so it can be fixed
     order = (sale.items || []).map((i) => Object.assign({}, i)).concat(order); renderOrder();
     const rm = byId('receiptModal'); if (rm) rm.classList.remove('show');
@@ -1006,14 +1099,19 @@ function voidSale(id, opts) {
     unvoidSale(sale.id, true);
   } });
 }
-function unvoidSale(id, silent) {
+async function unvoidSale(id, silent) {
+  if (!isOwner()) return;
   const all = getSalesList(), sale = all.find((s) => String(s.id) === String(id));
   if (!sale || !sale.voided) return;
-  const use = saleUsage(sale), short = Object.entries(use).filter(([ing, q]) => inventory[ing] !== undefined && inventory[ing] + 1e-9 < q);
-  if (short.length) { toast('Cannot restore ' + (sale.order_no || 'sale') + ' — not enough ' + short.map(([n]) => n).join(', ') + ' left', 'err'); return; }
-  Object.entries(use).forEach(([ing, q]) => { if (inventory[ing] === undefined) return; inventory[ing] = Math.max(0, fmtQty(inventory[ing] - q)); logStockChange(ing, -q, 'sale', (sale.order_no || 'Sale') + ' restored'); });
-  delete sale.voided;
-  setSalesList(all); saveInventory(); if (typeof pushFullState === 'function') pushFullState();
+  if (sharedMode) {
+    if (!await syncSaleStatus(sale, false)) return;
+  } else {
+    const use = saleUsage(sale), short = Object.entries(use).filter(([ing, q]) => inventory[ing] !== undefined && inventory[ing] + 1e-9 < q);
+    if (short.length) { toast('Cannot restore ' + (sale.order_no || 'sale') + ' — not enough ' + short.map(([n]) => n).join(', ') + ' left', 'err'); return; }
+    Object.entries(use).forEach(([ing, q]) => { if (inventory[ing] === undefined) return; inventory[ing] = Math.max(0, fmtQty(inventory[ing] - q)); logStockChange(ing, -q, 'sale', (sale.order_no || 'Sale') + ' restored'); });
+    delete sale.voided;
+    setSalesList(all); saveInventory();
+  }
   refreshAfterSaleChange();
   if (!silent) toast((sale.order_no || 'Sale') + ' restored', 'ok');
 }

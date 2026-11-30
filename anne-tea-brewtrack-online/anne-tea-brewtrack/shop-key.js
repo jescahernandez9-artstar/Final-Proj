@@ -47,7 +47,7 @@
     const url = typeof input === 'string' ? input : (input && input.url) || '';
     if (!isApi(url)) return origFetch(input, init);
     let res = await origFetch(input, withKey(init));
-    if (res.status === 401) {
+    if (res.status === 401 && (await res.clone().json().catch(() => null))?.error === 'shop_key_required') {
       const hadKey = !!getKey(); setKey('');
       if (!asking) asking = new Promise((r) => {
         const go = () => askForKey(hadKey).then(r);

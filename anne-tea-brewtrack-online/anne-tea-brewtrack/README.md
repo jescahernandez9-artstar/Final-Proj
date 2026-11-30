@@ -9,14 +9,22 @@ De Chavez · Hernandez · Marasigan · BSIT SM 3102
 
 ---
 
+## v12
+
+- Owner-only permissions cover account management, sale void and restore, product and recipe deletion, and verified ID deletion. Staff can access Restock and Stock History from Management.
+- Delivery and manual adjustment require a photo. Notes are optional.
+- Open camera in ID verification can capture the front of the ID. When OCR detects a different category, confirm the detected category or choose another photo before continuing.
+- Sessions expire five hours after sign-in. In shared mode, use a password after enrolling face sign-in to enable it on that device.
+- To upgrade a Flask installation, retain your existing database or `shared_data.json`.
+
 ## Latest improvements (Nov 2026)
 
 - **Identity verification (IT 312 final project)** – new accounts now require Valid ID + Face Recognition (see section below)
 - **Face recognition sign-in** – after verification the user chooses password only, or password or face
-- **Delete a verified ID** – the owner can delete it directly in Accounts; the identity's owner can delete it with face recognition + password
+- **Delete a verified ID** – only the Owner can delete it from Accounts
 - **Forgot password** – a 6-digit code is emailed to the account's registered email (needs `server.py` + SMTP, see below)
 - **GCash payment** – QR-style modal, unique reference number, confirm flow, receipt shows GCash ref
-- **Secure login** – SHA-256 password check, max 5 failed attempts → 2-minute lockout, session token (8h)
+- **Secure login** – SHA-256 password check, max 5 failed attempts → 2-minute lockout, five-hour session
 - **Light & Dark mode** – toggle button (bottom-right), preference saved
 - **UI/UX** – toast notifications, password show/hide, smoother buttons, themed panels
 - **Database** – `payment_ref` column on sales for GCash tracking
@@ -57,7 +65,7 @@ De Chavez · Hernandez · Marasigan · BSIT SM 3102
 - **Recipes** – view ingredient rules that drive auto-deduction
 
 ### Security
-- SHA-256 password check (demo) + 8-hour session token
+- SHA-256 password check (demo) + five-hour session
 - Role-based screens (Staff = POS only)
 - PHP backend uses bcrypt + signed tokens
 
@@ -167,7 +175,7 @@ Default demo password: **Annetea@1**
 
 | # | Requirement | How it is implemented |
 |---|---|---|
-| 1 | Valid ID upload, supported types shown | Step 1 lists Philippine National ID, Driver’s License, Passport, UMID; JPG/PNG/WEBP only; image-quality check (size, brightness, blur) |
+| 1 | Valid ID upload, supported types shown | Step 1 lists Philippine National ID, Driver’s License, Passport, UMID (PhilHealth-issued UMID cards are read as UMID); JPG/PNG/WEBP only; image-quality check (size, brightness, blur) |
 | 2 | OCR + completeness check + notification | Tesseract.js reads the ID; `idv-parser.js` extracts Full Name, DOB, Address, ID Number, Expiration; required fields differ per ID type; “scanned successfully” or “needs to be submitted again” with reasons; expired IDs rejected |
 | 3 | Face registration with on-screen guidance | Camera opens only after a successful scan. Guided, auto-captured steps: look straight, left, right, move closer, move farther. Live checks for *entire face visible*, *proper lighting*, one person only |
 | 4 | Face ↔ ID photo matching | face-api.js 128-d descriptors; ID portrait vs. frontal captures (best distance ≤ 0.55 and median ≤ 0.60). Match / no-match notification; unclear captures can be repeated (3 attempts) |
@@ -209,7 +217,6 @@ On the login screen: type the username, then tap **Sign in with face recognition
 | Who | Where | What is needed |
 |---|---|---|
 | **Owner** | Manage > Accounts > **Delete ID** | Direct delete (confirmation only) |
-| **The identity's owner (any role)** | Top bar > **My ID** > *Delete my verified ID* | **Password + live face check**, then a final confirm |
 
 Co-owners and staff cannot delete someone else's ID. After deletion the account shows "ID deleted"; the user (or the owner, via **Verify ID**) can verify again.
 If an account was verified before this update it has no saved face template, so only the owner can delete that ID.
@@ -261,7 +268,7 @@ Products, categories, recipes, inventory ingredients and accounts all support Cr
 A product shows **Out of stock · <ingredient>** and cannot be added when any ingredient in its recipe is below the amount one serving needs. The order is also checked when you add a second cup, raise a quantity, press Cash/GCash, and again when the sale is saved. Products with no recipe are never blocked.
 
 ### Restock / manual adjustment
-Reason: **Delivery** (adds stock, expiration date required) · **Manual adjustment** (choose Add or Remove; a note is required; adding stock needs an expiration date) · **Waste** (removes stock; no expiration date). The form shows "Pearl: 10 → 15" before you save, will not let stock go below zero, and has a **Clear** button.
+Reason: **Delivery** (adds stock, expiration date required) · **Manual adjustment** (choose Add or Remove; adding stock needs an expiration date) · **Waste** (removes stock; no expiration date). The form shows "Pearl: 10 → 15" before you save, will not let stock go below zero, and has a **Clear** button.
 
 ### No duplicate ingredients
 Typing "pearl", "Pearls" or " PEARL " resolves to the ingredient already saved as "Pearl" and the add/remove is applied to that one. Unknown names are refused (add them first in Stock), and adding an item whose name already exists is blocked. Renaming an ingredient updates every recipe that uses it. The ingredient fields are type-to-search lists.
@@ -282,7 +289,7 @@ Messages no longer disappear on a timer. Routine messages clear on your next cli
 - Undo now covers: completed sale (**Undo sale** puts the items back on the ticket and the ingredients back in stock), product add / edit / delete, category add / rename / delete / sugar setting, inventory item add / edit / rename / remove, restock and adjustments, removed GCash photo, account delete, and order lines.
 - Undoing a restock now reverses only that change, so sales made in between are not lost.
 
-### Void a sale (Owner / Co-owner)
+### Void a sale (Owner)
 History → **Void** on any sale: its ingredients go back into stock (logged as *Sale voided*), it is left out of Dashboard / Today totals and shown struck through. **Restore** re-applies it if there is enough stock. Each sale now records the exact ingredients it used.
 
 ### Expiration date rules
@@ -321,7 +328,6 @@ The last step of identity verification makes the user pick **Password only** or 
 
 ### Deleting a verified ID
 - **Owner:** Manage → Accounts → **Delete ID** (confirmation only).
-- **The person on the ID:** My ID → *Delete my verified ID* → password, then a live face check, then a final confirm.
 Deleting erases the ID details and face data and turns face sign-in off. The account stays and works with its password.
 
 ### Password-reset code by email: what you need to fill in
@@ -367,3 +373,28 @@ See **DEPLOY.md** for the step-by-step guide (GitHub → Neon database → Rende
 - `SHOP_KEY`: when set, each device types the shop key once (`shop-key.js`) before it can read or save shop data.
 - Password-reset email online uses Brevo (`BREVO_API_KEY`, `MAIL_FROM`) because free hosts block Gmail SMTP. Gmail SMTP still works on the shop PC.
 - The server only serves the page files (html/js/css/images). `.env`, `server.py`, `shared_data.json`, `schema.sql`, `php/` are never downloadable.
+
+
+---
+
+## ID type recognition (fix)
+- The check no longer needs exact text. It ignores line breaks, punctuation and capitalisation, tolerates a few OCR mistakes per word (e.g. "Phillppine ldentification"), and adds up several clues per ID (title words, labels, and the number pattern).
+- **PhilHealth ID** is now its own type (12-digit PIN like `12-345678901-2`). Before, it was lumped under UMID, whose number format is different, so it could never match.
+- If you pick the wrong type and the card is clearly another supported ID, the system switches to the right type and tells you ("Recognised as: PhilHealth ID (you selected UMID)").
+- If the card is not recognised, the message now says what to show (for example "Philippine Identification Card / Pambansang Pagkakakilanlan with the 16-digit card number"), or names the ID it looks like.
+- Sideways or upside-down photos are rotated and re-read automatically when nothing is recognised.
+- OCR is still imperfect: a blurry or glary photo can fail. Photograph the front of the card, flat and upright, in good light.
+
+
+---
+
+## Update (v11): ID scan fix + UMID
+- **PhilHealth ID removed** from the ID type choices. It is covered by **UMID**: a card showing PhilHealth is now recognised as UMID, and its 12-digit number (`0000-0000000-0` CRN or `00-000000000-0` PIN style) is accepted.
+- **Fix for "Date of Birth / ID Number is missing or unreadable":**
+  - The ID number is found even when OCR drops dashes, adds spaces, or reads digits as letters (O/I/S/B/Z → 0/1/5/8/2).
+  - Dates are found with spaces around the separators (`1999 / 05 / 12`) or none at all (`19990512`).
+  - If fields are still missing after passes 1–2, two extra OCR passes run on a high-contrast copy of the photo (helps with glare and faint print), and the results are combined.
+- Tip for UMID photos: use the side showing the CRN, name and date of birth, flat and upright, with no glare.
+
+## Update (v11): notifications top-right
+- Pop-up notifications (e.g. "Not enough stock — Baby Choco Chocolate (need 8 pcs, have 0 pcs)") now appear at the **top-right**, just under the top bar and any low/out-of-stock banners, so the customer can see them. Slide in from the right; error/out-of-stock ones have a red glow and bold text. "Dismiss all" sits on top. On phones they use the full width under the top bar.

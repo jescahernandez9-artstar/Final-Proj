@@ -9,9 +9,10 @@ Online (Render, see DEPLOY.md): started by  gunicorn server:app  with these envi
   DATABASE_URL   free Postgres (e.g. Neon) so data is kept when the free server sleeps or restarts
   BREVO_API_KEY + MAIL_FROM   password-reset emails over HTTPS (free hosts block Gmail SMTP)
 """
-from flask import Flask, request, jsonify, send_from_directory, abort
-import hashlib, hmac, json, os, re, secrets, smtplib, ssl, threading, time, urllib.request, urllib.error
-from datetime import datetime
+from flask import Flask, request, jsonify, send_from_directory, abort, g
+from itsdangerous import BadData, URLSafeTimedSerializer
+import base64, binascii, hashlib, math, hmac, json, os, re, secrets, smtplib, ssl, threading, time, urllib.request, urllib.error
+from datetime import datetime, timezone
 from email.message import EmailMessage
 from pathlib import Path
 
@@ -44,6 +45,14 @@ ENV_LOADED = load_env_file(ROOT / '.env')
 app = Flask(__name__, static_folder=None)
 if CORS:
     CORS(app)
+
+SESSION_SECONDS = 5 * 60 * 60
+SESSIONS = {}
+LOGIN_ATTEMPTS = {}
+ROLES = {'owner': 'Owner', 'co_owner': 'Co-owner', 'staff': 'Staff'}
+IDENTITY_FIELDS = {'fullName', 'idVerified', 'verificationId', 'faceTemplate', 'faceTemplateAt',
+                   'faceLogin', 'idDeletedAt', 'idDeletedBy'}
+DEMO_HASH = 'f981d29e764c7051b2e6dfa7a11e5801e471cf532f76d348aeafde1e2eb9af2c'
 
 DEFAULT = {
     "sales": [],
@@ -106,7 +115,20 @@ OLD_OWNER_EMAILS = {'', 'owner.annetea@gmail.com'}
 
 def _migrate(data):
     """v9: the owner account's Gmail is now jescahernandez9@gmail.com (replaces the old placeholder)."""
-    owner = (data.get('accounts') or {}).get('owner')
+    if data.get('accounts') is None:
+        data['accounts'] = {
+            user: {'pass': DEMO_HASH, 'role': role, 'name': ROLES[role], 'email': email}
+            for user, role, email in (
+                ('owner', 'owner', OWNER_EMAIL),
+                ('coowner', 'co_owner', 'coowner.annetea@gmail.com'),
+                ('staff', 'staff', 'staff.annetea@gmail.com'),
+            )
+        }
+    old_hash = hashlib.sha256(b'1234').hexdigest()
+    for account in data['accounts'].values():
+        if account.get('pass') == old_hash:
+            account['pass'] = DEMO_HASH
+    owner = data['accounts'].get('owner')
     if isinstance(owner, dict) and str(owner.get('email') or '').strip().lower() in OLD_OWNER_EMAILS:
         owner['email'] = OWNER_EMAIL
     return data
@@ -210,39 +232,245 @@ def key_check():
 def health():
     return jsonify({"ok": True, "shared": True, "needs_key": bool(SHOP_KEY), "storage": "database" if DATABASE_URL else "file"})
 
+def error(message, status):
+    return jsonify(ok=False, error=message), status
+
+
+def json_body():
+    body = request.get_json(silent=True)
+    return body if isinstance(body, dict) else {}
+
+
+def stamp():
+    return datetime.now(timezone.utc).isoformat()
+
+
+@app.before_request
+def require_session():
+    path = request.path
+    if not path.startswith('/api/') or path.startswith('/api/forgot/') or path in (
+        '/api/health', '/api/key-check', '/api/session/login',
+    ):
+        return None
+    token = request.headers.get('Authorization', '').removeprefix('Bearer ')
+    with DATA_LOCK:
+        current = SESSIONS.get(token)
+        if not current or current['expires'] <= time.time():
+            SESSIONS.pop(token, None)
+            return error('Sign in again.', 401)
+        account = load_data()['accounts'].get(current['user'])
+        if not account or account.get('role') != current['role']:
+            SESSIONS.pop(token, None)
+            return error('Sign in again.', 401)
+    g.token, g.user, g.role = token, current['user'], current['role']
+
+
+def valid_hash(value):
+    return isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value) is not None
+
+
+def matches_password(account, value):
+    return valid_hash(value) and hmac.compare_digest(account.get('pass', ''), value)
+
+
+def visible_account(user, account):
+    return {key: value for key, value in account.items() if key != 'pass' and
+            (user == g.user or key not in ('faceTemplate', 'faceTemplateAt'))}
+
+
+def face_key(account, secret):
+    payload = account['pass'] + ':' + str(account.get('faceTemplateAt') or '')
+    return hmac.new(secret.encode(), payload.encode(), hashlib.sha256).hexdigest()
+
+
+@app.route('/api/session/login', methods=['POST'])
+@locked
+def login():
+    body = json_body()
+    user = str(body.get('username') or '').strip().lower()
+    now = time.time()
+    key = (request.remote_addr, user)
+    for old in [key for key, (_, expiry) in LOGIN_ATTEMPTS.items() if expiry <= now]:
+        LOGIN_ATTEMPTS.pop(old)
+    attempts, until = LOGIN_ATTEMPTS.get(key, (0, now + 120))
+    if attempts >= 5:
+        return error('Too many attempts. Wait two minutes and try again.', 429)
+    db = load_data()
+    account = db['accounts'].get(user)
+    matches = account and matches_password(account, body.get('passwordHash'))
+    secret = db.get('auth_secret')
+    device = body.get('deviceKey')
+    if not matches and account and secret and account.get('faceLogin') and isinstance(device, str):
+        serializer = URLSafeTimedSerializer(secret, salt='brewtrack-face-device')
+        try:
+            matches = serializer.loads(device, max_age=30 * 86400) == [user, face_key(account, secret)]
+        except BadData:
+            pass
+    if not matches:
+        LOGIN_ATTEMPTS[key] = (attempts + 1, until)
+        return error('Invalid credentials. Sign in with your password.', 401)
+    LOGIN_ATTEMPTS.pop(key, None)
+    if not secret:
+        secret = db['auth_secret'] = secrets.token_hex(32)
+        save_data(db)
+    for expired in [key for key, value in SESSIONS.items() if value['expires'] <= now]:
+        SESSIONS.pop(expired)
+    token = secrets.token_urlsafe(32)
+    expires = now + SESSION_SECONDS
+    SESSIONS[token] = {'user': user, 'role': account['role'], 'expires': expires}
+    g.user = user
+    device_key = URLSafeTimedSerializer(secret, salt='brewtrack-face-device').dumps([user, face_key(account, secret)])
+    return jsonify(token=token, expires=int(expires * 1000), account=visible_account(user, account), deviceKey=device_key)
+
+
+@app.route('/api/session/logout', methods=['POST'])
+@locked
+def logout():
+    SESSIONS.pop(g.token, None)
+    return jsonify(ok=True)
+
+
+@app.route('/api/session/password', methods=['POST'])
+def check_password():
+    account = load_data()['accounts'].get(g.user) or {}
+    if not matches_password(account, json_body().get('passwordHash')):
+        return error('Invalid password.', 403)
+    return jsonify(ok=True)
+
+
+def visible_records(db):
+    return [record for record in db['verifications'] if g.role == 'owner' or record.get('username') == g.user]
+
+
 @app.route('/api/state', methods=['GET'])
 def get_state():
-    """Full shared state for clients"""
-    return jsonify(load_data())
+    db = load_data()
+    result = {key: db[key] for key in DEFAULT}
+    result['accounts'] = {
+        user: visible_account(user, account) for user, account in db['accounts'].items()
+        if g.role == 'owner' or user == g.user
+    }
+    result['verifications'] = visible_records(db)
+    if g.role != 'owner':
+        result['verified_id_hashes'] = [
+            record.get('idNumberHash') for record in db['verifications']
+            if record.get('status') == 'verified' and record.get('username') in db['accounts']
+        ]
+    return jsonify(result)
+
+
+def merge_verification(db, record):
+    safe = {key: value for key, value in record.items()
+            if key not in ('image', 'photo', 'face', 'descriptor', 'descriptors')}
+    records = {item['id']: item for item in db['verifications']}
+    if safe['id'] not in records or safe['status'] == 'deleted':
+        records[safe['id']] = safe
+    db['verifications'] = sorted(records.values(), key=lambda item: str(item.get('time', '')), reverse=True)[:500]
+
+
+@app.route('/api/accounts/<user>', methods=['POST', 'DELETE'])
+@locked
+def account_api(user):
+    db = load_data()
+    accounts = db['accounts']
+    current = accounts.get(user)
+    owner = g.role == 'owner'
+    if not owner and user != g.user:
+        return error('Owner access required.', 403)
+    if request.method == 'DELETE':
+        if not owner or user in ('owner', g.user):
+            return error('This account cannot be deleted.', 403)
+        if user not in accounts:
+            return error('Account not found.', 404)
+        del accounts[user]
+        save_data(db)
+        return jsonify(ok=True)
+    body = json_body()
+    incoming, record = body.get('account'), body.get('verification')
+    if not isinstance(incoming, dict) or not re.fullmatch(r'[a-z0-9_.-]{2,40}', user):
+        return error('Invalid account.', 400)
+    updated = dict(current or {})
+    updated.update({key: value for key, value in incoming.items() if key in IDENTITY_FIELDS})
+    role = incoming.get('role', updated.get('role'))
+    if not owner and (not current or role != current.get('role')):
+        return error('Only the Owner can change roles.', 403)
+    if owner:
+        if role not in ROLES or (user in ('owner', g.user) and role != 'owner'):
+            return error('Invalid role.', 400)
+        updated.update(role=role, name=ROLES[role], email=incoming.get('email') or '')
+    password = incoming.get('pass')
+    if password is not None:
+        if not valid_hash(password) or (not owner and not matches_password(current, body.get('currentPasswordHash'))):
+            return error('Password change denied.', 403)
+        updated['pass'] = password
+    if not updated.get('pass'):
+        return error('Password required.', 400)
+    was_verified = bool(current and current.get('idVerified'))
+    if not current and not updated.get('idVerified'):
+        return error('Verify the new account’s identity first.', 400)
+    if updated.get('idVerified') and was_verified:
+        for field in IDENTITY_FIELDS - {'faceLogin'}:
+            if field in current:
+                updated[field] = current[field]
+            else:
+                updated.pop(field, None)
+    if was_verified and not updated.get('idVerified'):
+        if not owner:
+            return error('Only the Owner can delete a verified ID.', 403)
+        rid = current.get('verificationId') or 'IDV-' + secrets.token_hex(8)
+        when = stamp()
+        old_record = next((item for item in db['verifications'] if item['id'] == rid), {})
+        for field in ('faceTemplate', 'faceTemplateAt', 'fullName'):
+            updated.pop(field, None)
+        updated.update(faceLogin=False, verificationId='', idDeletedAt=when, idDeletedBy=g.user)
+        merge_verification(db, {
+            'id': rid, 'status': 'deleted', 'username': user, 'role': role,
+            'time': old_record.get('time') or when, 'verifiedBy': old_record.get('verifiedBy', ''),
+            'deletedAt': when, 'deletedBy': g.user, 'deleteMethod': 'owner (Accounts)',
+            'reasons': ['Verified ID and face data deleted'],
+        })
+    elif updated.get('idVerified') and not was_verified:
+        if (not isinstance(record, dict) or not record.get('id') or record.get('username') != user or
+                record.get('status') != 'verified' or record['id'] != updated.get('verificationId')):
+            return error('Verification record is required.', 400)
+        if any(item.get('status') == 'verified' and item.get('idNumberHash') == record.get('idNumberHash')
+               and item.get('username') in accounts for item in db['verifications']):
+            return error('This ID is already verified for an account.', 409)
+        merge_verification(db, dict(record, verifiedBy=g.user))
+    accounts[user] = updated
+    save_data(db)
+    return jsonify(ok=True, account=visible_account(user, updated))
+
+
+def catalog_products(catalog):
+    return {product['id']: product for category in catalog['categories']
+            for product in catalog['menu'].get(category['id'], [])}
+
 
 @app.route('/api/state', methods=['POST'])
 @locked
 def post_state():
-    """Merge client keys into shared store"""
-    body = request.json or {}
+    if g.role not in ('owner', 'co_owner'):
+        return error('Management access required.', 403)
+    body = json_body()
+    if set(body) != {'catalog'}:
+        return error('Use the corresponding data endpoint.', 403)
+    incoming = body['catalog']
     db = load_data()
-    if isinstance(body.get('stock_logs'), list) or isinstance(body.get('stock_logs_removed'), list):
-        merge_stock_logs(db, body.get('stock_logs'), body.get('stock_logs_removed'))
-    for key in ('sales', 'inventory', 'accounts',
-                'ingredient_expiry', 'ingredient_min', 'ingredient_unit', 'product_expiry', 'custom_products'):
-        if key in body and body[key] is not None:
-            db[key] = body[key]
-    cat = body.get('catalog')       # products + categories + recipes (validated shape only)
-    if isinstance(cat, dict) and isinstance(cat.get('categories'), list) and isinstance(cat.get('menu'), dict):
-        db['catalog'] = cat
-    # identity-verification records are merged by id so devices never erase each other's records
-    if isinstance(body.get('verifications'), list):
-        by_id = {v.get('id'): v for v in db['verifications']}
-        for v in body['verifications']:
-            old = by_id.get(v.get('id'))
-            if old is None:
-                db['verifications'].append(v); by_id[v.get('id')] = v
-            elif v.get('status') == 'deleted' and old.get('status') != 'deleted':   # a deletion always wins
-                db['verifications'][db['verifications'].index(old)] = v; by_id[v.get('id')] = v
-        db['verifications'].sort(key=lambda v: v.get('time', ''), reverse=True)
-        db['verifications'] = db['verifications'][:500]
+    try:
+        products = catalog_products(incoming)
+        original = catalog_products(db['catalog']) if db['catalog'] else {}
+    except (AttributeError, KeyError, TypeError):
+        return error('Invalid catalog.', 400)
+    if g.role != 'owner':
+        for key, product in original.items():
+            replacement = products.get(key)
+            if not replacement or ((product.get('recipe') or product.get('options')) and
+                                   not (replacement.get('recipe') or replacement.get('options'))):
+                return error('Only the Owner can delete products and recipes.', 403)
+    db['catalog'] = incoming
     save_data(db)
-    return jsonify({"ok": True})
+    return jsonify(ok=True)
 
 @app.route('/api/sales', methods=['GET'])
 def get_sales():
@@ -252,7 +480,11 @@ def get_sales():
 @locked
 def post_sale():
     db = load_data()
-    sale = request.json or {}
+    sale = json_body()
+    if sale.get('voided'):
+        return error('Only the Owner can void a recorded sale.', 403)
+    sale['user'] = g.user
+    sale['roleLabel'] = ROLES[g.role]
     if not sale.get('id'):
         sale['id'] = int(datetime.now().timestamp() * 1000)
     if not sale.get('time'):
@@ -264,26 +496,69 @@ def post_sale():
         save_data(db)
     return jsonify({"ok": True, "sale": sale})
 
+def stock_entry(log_id, item, change, balance, reason, notes, expiry=None, photo=None):
+    return {
+        'id': log_id, 'ingredient': item, 'change': change, 'balance': balance, 'reason': reason,
+        'notes': notes, 'expiry': expiry, 'photo': photo, 'user': g.user, 'time': stamp(),
+    }
+
+
+@app.route('/api/sales/<sale_id>/status', methods=['POST'])
+@locked
+def sale_status(sale_id):
+    if g.role != 'owner':
+        return error('Only the Owner can void or restore sales.', 403)
+    db = load_data()
+    sale = next((row for row in db['sales'] if str(row.get('id')) == sale_id), None)
+    if sale is None:
+        return error('Sale not found.', 404)
+    body = json_body()
+    voided = body.get('voided')
+    if not isinstance(voided, bool):
+        return error('Choose whether to void or restore the sale.', 400)
+    if bool(sale.get('voided')) == voided:
+        return jsonify(ok=True)
+    usage = sale.get('used')
+    if not isinstance(usage, dict):
+        usage = body.get('usage', {})
+    if not isinstance(usage, dict) or any(type(qty) not in (int, float) or not math.isfinite(qty) or qty < 0
+                                          for qty in usage.values()):
+        return error('Invalid ingredient quantities.', 400)
+    inventory = db['inventory'] or {}
+    items = {item: qty for item, qty in usage.items() if item in inventory}
+    if not voided and any(inventory[item] + 1e-9 < qty for item, qty in items.items()):
+        return error('There is not enough stock to restore this sale.', 409)
+    logs = []
+    for item, qty in items.items():
+        change = qty if voided else -qty
+        inventory[item] = max(0, round(inventory[item] + change, 2))
+        notes = (sale.get('order_no') or 'Sale') + (' voided' if voided else ' restored')
+        logs.append(stock_entry(secrets.token_hex(12), item, change, inventory[item],
+                                'void' if voided else 'sale', notes))
+    if voided:
+        sale['voided'] = {'by': g.user, 'time': stamp()}
+    else:
+        sale.pop('voided', None)
+    merge_stock_logs(db, logs, None)
+    save_data(db)
+    return jsonify(ok=True)
+
+
 @app.route('/api/verifications', methods=['GET'])
 def get_verifications():
-    """Identity verification records (masked ID numbers only - no ID photos; face templates live on the account, never in these records)"""
-    return jsonify(load_data().get('verifications', []))
+    return jsonify(visible_records(load_data()))
+
 
 @app.route('/api/verifications', methods=['POST'])
 @locked
 def post_verification():
+    rec = json_body()
+    if not rec.get('id') or rec.get('status') != 'failed':
+        return error('Only failed attempts can be saved here.', 400)
     db = load_data()
-    rec = request.json or {}
-    if not rec.get('id') or rec.get('status') not in ('verified', 'failed', 'deleted'):
-        return jsonify({"ok": False, "error": "invalid record"}), 400
-    # never accept images / raw biometric data, even if a client sends them
-    for banned in ('image', 'photo', 'face', 'descriptor', 'descriptors'):
-        rec.pop(banned, None)
-    if rec['id'] not in {v.get('id') for v in db['verifications']}:
-        db['verifications'].insert(0, rec)
-        db['verifications'] = db['verifications'][:500]
-        save_data(db)
-    return jsonify({"ok": True})
+    merge_verification(db, dict(rec, username=g.user, verifiedBy=g.user))
+    save_data(db)
+    return jsonify(ok=True)
 
 # ---------------------------------------------------------------------------
 # FORGOT PASSWORD - the 6-digit code is emailed to the address registered on the account.
@@ -457,7 +732,11 @@ def inventory_api():
         if isinstance(body.get('ingredient_unit'), dict):
             db['ingredient_unit'] = body['ingredient_unit']
         if isinstance(body.get('stock_logs'), list) or isinstance(body.get('stock_logs_removed'), list):
-            merge_stock_logs(db, body.get('stock_logs'), body.get('stock_logs_removed'))
+            manual_ids = {str(log['id']) for log in db['stock_logs'] if log.get('operation') == 'manual'}
+            incoming = [log for log in (body.get('stock_logs') or [])
+                        if isinstance(log, dict) and str(log.get('id')) not in manual_ids and not log.get('operation')]
+            removed = [key for key in (body.get('stock_logs_removed') or []) if str(key) not in manual_ids]
+            merge_stock_logs(db, incoming, removed)
         save_data(db)
         return jsonify({"ok": True})
     return jsonify({
@@ -468,6 +747,79 @@ def inventory_api():
         "stock_logs": db.get('stock_logs', []),
         "stock_logs_removed": db.get('stock_logs_removed', [])
     })
+
+def valid_photo(photo):
+    prefix = 'data:image/jpeg;base64,'
+    if not isinstance(photo, str) or not photo.startswith(prefix) or len(photo) > 2_000_000:
+        return False
+    try:
+        image = base64.b64decode(photo[len(prefix):], validate=True)
+    except (binascii.Error, ValueError):
+        return False
+    return len(image) > 4 and image.startswith(b'\xff\xd8\xff') and image.endswith(b'\xff\xd9')
+
+
+@app.route('/api/inventory/adjustments/<log_id>', methods=['POST', 'DELETE'])
+@locked
+def adjust_stock(log_id):
+    if not re.fullmatch(r'[a-f0-9-]{20,50}', log_id):
+        return error('Invalid stock adjustment.', 400)
+    db = load_data()
+    inventory = db['inventory'] or {}
+    expiries = db['ingredient_expiry']
+    old = next((entry for entry in db['stock_logs'] if str(entry.get('id')) == log_id), None)
+    if request.method == 'DELETE':
+        if not old:
+            return jsonify(ok=True)
+        if old.get('operation') != 'manual' or (g.role != 'owner' and old['user'] != g.user):
+            return error('This account cannot undo the stock change.', 403)
+        item = old['ingredient']
+        if item not in inventory or inventory[item] - old['change'] < -1e-9:
+            return error('Current stock cannot support undoing this change.', 409)
+        inventory[item] = max(0, round(inventory[item] - old['change'], 2))
+        if old['expiry'] and expiries.get(item) == old['expiry']:
+            if old.get('previousExpiry'):
+                expiries[item] = old['previousExpiry']
+            else:
+                expiries.pop(item, None)
+        merge_stock_logs(db, None, [log_id])
+        save_data(db)
+        return jsonify(ok=True)
+    if old and old.get('operation') == 'manual' and old['user'] == g.user:
+        return jsonify(ok=True, previous=round(old['balance'] - old['change'], 2), balance=old['balance'])
+    if old or log_id in db['stock_logs_removed']:
+        return error('This adjustment ID is already used.', 409)
+    body = json_body()
+    item, reason, delta = body.get('ingredient'), body.get('reason'), body.get('change')
+    date, photo = body.get('expiry'), body.get('photo')
+    if not isinstance(item, str) or item not in inventory:
+        return error('This ingredient is no longer in the inventory.', 404)
+    if (reason not in ('restock', 'adjustment', 'waste') or type(delta) not in (int, float) or
+            not math.isfinite(delta) or not delta or abs(delta) > 1e9 or (reason == 'waste' and delta > 0)):
+        return error('Enter a valid stock change.', 400)
+    if (reason != 'waste' or photo) and not valid_photo(photo):
+        return error('Attach a proof photo using Choose file or Open camera.', 400)
+    if reason == 'waste':
+        date = None
+    else:
+        try:
+            datetime.strptime(date, '%Y-%m-%d')
+        except (ValueError, TypeError):
+            return error('Enter a valid expiration date.', 400)
+    previous = inventory[item]
+    balance = round(previous + delta, 2)
+    if balance < 0:
+        return error('The change would reduce stock below zero.', 409)
+    previous_expiry = expiries.get(item)
+    if date:
+        expiries[item] = date
+    inventory[item] = balance
+    log = stock_entry(log_id, item, delta, balance, reason, str(body.get('notes') or '')[:120], date, photo)
+    log.update(operation='manual', previousExpiry=previous_expiry)
+    merge_stock_logs(db, [log], None)
+    save_data(db)
+    return jsonify(ok=True, previous=previous, balance=balance)
+
 
 @app.after_request
 def no_cache(resp):

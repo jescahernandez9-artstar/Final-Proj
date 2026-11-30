@@ -8,7 +8,7 @@
 
    Privacy: ID photo and camera frames stay in memory only and are discarded when the dialog closes.
    Saved: the verification record (masked ID number, result, scores), the account, and a FACE TEMPLATE
-   (numeric descriptors, not photos) so the person can sign in with their face and later delete their own ID. */
+   (numeric descriptors, not photos) so the person can sign in with their face. */
 (function () {
   'use strict';
 
@@ -49,7 +49,7 @@
   // =====================================================================
   function canEnter(n) {
     if (!S) return false;
-    if (n >= 2 && !S.fileReady) return false;
+    if (n >= 2 && !(S.fileReady && S.consent && S.idType)) return false;
     if (n >= 3 && !S.idOk) return false;
     if (n >= 4 && !S.captureDone) return false;
     if (n >= 5 && !S.faceOk) return false;                 // personal info needs ID scan AND face match
@@ -70,7 +70,13 @@
   // =====================================================================
   // OPEN / CLOSE
   // =====================================================================
+  function canVerify(user) {
+    return !!session && (isOwner() || (!!user && user === session.username));
+  }
+
   window.openIdentityVerification = function (targetUser) {
+    if (!canVerify(targetUser)) return;
+    if (targetUser && (!loadAccounts()[targetUser] || loadAccounts()[targetUser].idVerified)) return;
     cleanup();
     S = freshState(); S.target = (typeof targetUser === 'string' && targetUser) ? targetUser : '';
     $('idvModal').classList.add('show');
@@ -82,6 +88,8 @@
     if (S) {
       S.loopToken++;
       if (S.previewUrl) { try { URL.revokeObjectURL(S.previewUrl); } catch (e) {} }
+      S.worker?.terminate().catch(() => {});
+      S.worker = null;
       S.idCanvas = null; S.idDescriptor = null; S.descriptors = {};
     }
     stopCamera();
@@ -94,22 +102,19 @@
     }
     cleanup();
     $('idvModal').classList.remove('show');
+    $('idvRoot').replaceChildren();
   };
 
   // Make sure the camera is released whenever any code closes all dialogs
   const _closeAll = window.closeAllModals;
   window.closeAllModals = function () {
-    if (S) cleanup();
+    if (S) window.idvCancel(true);
     if (_closeAll) _closeAll();
   };
 
   // =====================================================================
   // LIBRARIES
   // =====================================================================
-  function libsReady() {
-    return !!(window.Tesseract && window.faceapi);
-  }
-
   function ensureModels() {
     if (modelsPromise) return modelsPromise;
     modelsPromise = (async () => {
@@ -161,7 +166,7 @@
   function step1Html() {
     const types = Object.entries(P.ID_TYPES);
     return `
-      <h3>Step 1 · Upload a valid government ID</h3>
+      <h3>Step 1 · Add a photo of a government ID</h3>
       <p class="hint-text">Supported IDs (choose one):</p>
       <ul class="idv-chips">${types.map(([, t]) => `<li>${esc(t.label)}</li>`).join('')}</ul>
       <div class="field">
@@ -174,11 +179,12 @@
       <div class="field">
         <label for="idvFile">Photo of the ID (front side)</label>
         <input type="file" id="idvFile" accept="image/jpeg,image/png,image/webp" />
+        <button type="button" id="idvOpenCamera" class="btn-sm">Open camera</button>
       </div>
       <div id="idvPreview" class="idv-preview" ${S.previewUrl ? '' : 'hidden'}>${S.previewUrl ? `<img src="${S.previewUrl}" alt="Uploaded ID preview" />` : ''}</div>
       <p id="idvFileMsg" class="error-msg" role="alert" hidden></p>
       <p class="hint-text idv-tips">Tips: place the ID flat, upright and fully in frame with all four corners visible, in good light and without glare. Upload the side that shows your photo and personal details.</p>
-      <label class="check idv-consent"><input type="checkbox" id="idvConsent" ${S.consent ? 'checked' : ''}/> <span>I consent to my ID and face being processed <b>on this device</b> for identity verification. The ID photo and camera images are not saved. A numeric <b>face template</b> (not a photo) is saved with my account so I can use face sign-in and confirm it is me before deleting my verified ID; I can delete it any time. (Use sample / synthetic IDs for testing and demos.)</span></label>
+      <label class="check idv-consent"><input type="checkbox" id="idvConsent" ${S.consent ? 'checked' : ''}/> <span>I consent to my ID and face being processed <b>on this device</b> for identity verification. The ID photo and camera images are not saved. A numeric <b>face template</b> (not a photo) is saved with my account so I can use face sign-in. The Owner can remove it with my verified ID. (Use sample / synthetic IDs for testing and demos.)</span></label>
       <div class="idv-actions">
         <button type="button" class="btn-primary" id="idvNext1" disabled>Scan ID</button>
         <button type="button" class="modal-close" onclick="idvCancel()">Cancel</button>
@@ -190,35 +196,62 @@
     const refresh = () => { next.disabled = !(S.consent && S.idType && S.fileReady); };
     type.addEventListener('change', () => { S.idType = type.value; refresh(); });
     consent.addEventListener('change', () => { S.consent = consent.checked; refresh(); });
-    file.addEventListener('change', async () => {
-      const msg = $('idvFileMsg'); msg.hidden = true;
-      S.fileReady = false; S.idCanvas = null; refresh();
-      const f = file.files && file.files[0];
-      if (!f) return;
-      try {
-        if (!/^image\/(jpeg|png|webp)$/.test(f.type)) throw new Error('Unsupported file. Please upload a JPG, PNG or WEBP photo of your ID.');
-        if (f.size > 8 * 1024 * 1024) throw new Error('Image is too large (max 8 MB).');
-        const { canvas, url } = await loadImageToCanvas(f);
-        if (S.previewUrl) { try { URL.revokeObjectURL(S.previewUrl); } catch (e) {} }
-        S.previewUrl = url;
-        const q = imageQuality(canvas);
-        const prev = $('idvPreview'); prev.hidden = false; prev.innerHTML = `<img src="${url}" alt="Uploaded ID preview" />`;
-        if (q.problem) throw new Error(q.problem);
-        S.idCanvas = canvas; S.file = f; S.fileReady = true;
-      } catch (e) {
-        msg.textContent = e.message || 'Could not read that image. Please submit it again.';
-        msg.hidden = false;
-        file.value = '';
-      }
+    const current = S;
+    let photoRequest = 0;
+    async function selectPhoto(source) {
+      if (!source || S !== current || S.step !== 1) return;
+      const request = ++photoRequest;
+      const selecting = () => S === current && S.step === 1 && request === photoRequest;
+      const msg = $('idvFileMsg'), preview = $('idvPreview');
+      msg.hidden = true;
+      current.fileReady = false;
+      current.idCanvas = null;
+      if (current.previewUrl.startsWith('blob:')) URL.revokeObjectURL(current.previewUrl);
+      current.previewUrl = '';
+      preview.replaceChildren();
+      preview.hidden = true;
       refresh();
+      const fromCamera = typeof source === 'string';
+      let url = '';
+      try {
+        if (!fromCamera && !/^image\/(jpeg|png|webp)$/.test(source.type)) throw new Error('Use a JPG, PNG or WebP photo.');
+        if (!fromCamera && source.size > 8 * 1024 * 1024) throw new Error('Image is too large (max 8 MB).');
+        url = fromCamera ? source : URL.createObjectURL(source);
+        const canvas = await loadImageToCanvas(url);
+        if (!selecting()) return;
+        current.previewUrl = url;
+        const image = document.createElement('img');
+        image.src = url;
+        image.alt = 'ID photo preview';
+        preview.replaceChildren(image);
+        preview.hidden = false;
+        const check = imageQuality(canvas);
+        if (check.problem) throw new Error(check.problem);
+        current.idCanvas = canvas;
+        current.fileReady = true;
+      } catch (error) {
+        if (!selecting()) return;
+        msg.textContent = error.message || 'Could not read the ID photo.';
+        msg.hidden = false;
+      } finally {
+        if (!fromCamera && url && url !== current.previewUrl) URL.revokeObjectURL(url);
+        if (selecting()) refresh();
+      }
+    }
+    file.addEventListener('change', () => {
+      const source = file.files[0];
+      file.value = '';
+      selectPhoto(source);
     });
+    $('idvOpenCamera').addEventListener('click', () => openCamera(selectPhoto, {
+      title: 'Take a photo of the front of the ID', max: 2000, nativeFile: true
+    }));
     next.addEventListener('click', () => go(2));
     refresh();
   }
 
-  function loadImageToCanvas(file) {
+  function loadImageToCanvas(url) {
     return new Promise((resolve, reject) => {
-      const url = URL.createObjectURL(file);
       const img = new Image();
       img.onload = () => {
         const max = 2000;
@@ -226,9 +259,9 @@
         const c = document.createElement('canvas');
         c.width = Math.round(img.naturalWidth * scale); c.height = Math.round(img.naturalHeight * scale);
         c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-        resolve({ canvas: c, url });
+        resolve(c);
       };
-      img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('The file could not be opened as an image.')); };
+      img.onerror = () => { reject(new Error('The file could not be opened as an image.')); };
       img.src = url;
     });
   }
@@ -326,14 +359,20 @@
   }
 
   async function ocrOnce(canvas, psm, label, base, span) {
+    const current = S;
     const worker = await Tesseract.createWorker('eng', 1, {
-      logger: (m) => { if (m.status === 'recognizing text') setScan(label + ' ' + Math.round(m.progress * 100) + '%', base + m.progress * span); }
+      logger: (m) => { if (S === current && m.status === 'recognizing text') setScan(label + ' ' + Math.round(m.progress * 100) + '%', base + m.progress * span); }
     });
     try {
+      if (S !== current) return { text: '', conf: 0 };
+      current.worker = worker;
       await worker.setParameters({ tessedit_pageseg_mode: String(psm), user_defined_dpi: '300' });
       const { data } = await worker.recognize(canvas);
       return { text: data.text || '', conf: data.confidence || 0 };
-    } finally { await worker.terminate(); }
+    } finally {
+      if (S === current) current.worker = null;
+      await worker.terminate().catch(() => {});
+    }
   }
 
   function rotateCanvas(src, deg) {
@@ -365,49 +404,47 @@
   }
 
   async function runScan() {
-    const fail = (reasons) => scanFailed(reasons);
-    if (!libsReady()) return fail(['The OCR / face libraries did not load. Check your internet connection, reload the page, and try again.']);
+    const current = S;
+    const isCurrent = () => S === current && current.step === 2;
+    const fail = reasons => { if (isCurrent()) return scanFailed(reasons); };
+    if (!window.Tesseract) return fail(['The ID scanner did not load. Reload and try again.']);
     try {
-      setScan('Loading face models…', 6);
-      await ensureModels();
-      if (!S) return;
 
       // --- OCR ---
       const prepared = preprocessForOCR(S.idCanvas);
       setScan('Reading text (pass 1)…', 15);
       let r1 = await ocrOnce(prepared, 11, 'Reading text (pass 1)…', 15, 35);
-      if (!S) return;
+      if (!isCurrent()) return;
       let text = r1.text, conf = r1.conf;
-      // Work out which ID the card really is. If the user picked the wrong type and we are confident, switch to the right one.
-      const note = { from: '', to: '' };
-      const settleType = (txt) => {
-        const det = P.detectType(txt), sel = S.idType, selScore = det.scores[sel] || 0;
-        if (det.best && det.best !== sel && selScore < P.MATCH_MIN && det.score - selScore >= 1.5) { note.from = note.from || sel; note.to = det.best; S.idType = det.best; }
-        return det;
+      const mismatch = () => {
+        const detected = P.detectType(text);
+        return conf >= 30 && detected.best && detected.best !== current.idType &&
+          detected.score - detected.runnerUp >= 2;
       };
-      settleType(text);
+      const warn = () => warnCategory(current.idType, P.detectType(text).best);
+      if (mismatch()) return warn();
       let parsed = P.parseID(text, S.idType);
       let check = P.validateExtraction(S.idType, parsed.fields);
-      if (!check.ok && check.missing.length) {
+      if (!parsed.typeMatch || (!check.ok && check.missing.length)) {
         setScan('Some fields missing — trying a second pass…', 52);
         const r2 = await ocrOnce(prepared, 6, 'Reading text (pass 2)…', 52, 28);
-        if (!S) return;
+        if (!isCurrent()) return;
         text = text + '\n' + r2.text; conf = Math.max(conf, r2.conf);
-        settleType(text);
+        if (mismatch()) return warn();
         parsed = P.mergeParsed(P.parseID(text.split('\n').slice(0, r1.text.split('\n').length).join('\n'), S.idType), P.parseID(r2.text, S.idType));
         check = P.validateExtraction(S.idType, parsed.fields);
       }
       // Still missing something? Third pass on a high-contrast copy of the photo, then fill only the gaps.
-      if (!check.ok && check.missing.length) {
+      if (!parsed.typeMatch || (!check.ok && check.missing.length)) {
         setScan('Still missing details — trying a sharper copy of the photo…', 60);
         try {
           const bin = binarizeForOCR(prepared);
           const r3 = await ocrOnce(bin, 6, 'Reading text (pass 3)…', 60, 10);
-          if (!S) return;
+          if (!isCurrent()) return;
           const r4 = await ocrOnce(bin, 11, 'Reading text (pass 4)…', 70, 10);
-          if (!S) return;
+          if (!isCurrent()) return;
           text = text + '\n' + r3.text + '\n' + r4.text; conf = Math.max(conf, r3.conf, r4.conf);
-          settleType(text);
+          if (mismatch()) return warn();
           const p3 = P.parseID(r3.text, S.idType), p4 = P.parseID(r4.text, S.idType);
           parsed = P.mergeParsed(P.mergeParsed(parsed, p3), p4);
           // Fields can also be spread across passes (label in one, value in another), so parse the combined text as a last gap-filler.
@@ -420,14 +457,14 @@
         for (const deg of [90, 270, 180]) {
           setScan('Card not recognised — trying the photo rotated ' + deg + '°…', 70);
           const rr = await ocrOnce(rotateCanvas(prepared, deg), 11, 'Reading rotated photo…', 70, 12);
-          if (!S) return;
+          if (!isCurrent()) return;
           if (P.detectType(rr.text).best) {
-            text = rr.text; conf = Math.max(conf, rr.conf); settleType(text);
+            text = rr.text; conf = Math.max(conf, rr.conf);
+            if (mismatch()) return warn();
             parsed = P.parseID(text, S.idType); check = P.validateExtraction(S.idType, parsed.fields); break;
           }
         }
       }
-      S.typeSwitch = note.to ? { from: note.from, to: note.to } : null;
       S.ocrConf = Math.round(conf);
 
       const reasons = [];
@@ -444,23 +481,25 @@
         check.problems.forEach((p) => reasons.push(p));
       }
 
-      // --- Face on the ID photo (needed for matching later) ---
+      if (reasons.length) return fail(reasons);
       setScan('Locating the photo on the ID…', 84);
-      const idFace = await detectIdFace(S.idCanvas);
-      if (!S) return;
+      await ensureModels();
+      if (!isCurrent()) return;
+      const idFace = await detectIdFace(current.idCanvas);
+      if (!isCurrent()) return;
       if (!idFace) reasons.push('No clear face photo was found on the ID. Make sure the portrait is visible and not covered by glare.');
 
       // --- Duplicate ID check (same ID number already used for a verified account) ---
       let hash = '';
       if (parsed.fields.idNumber) {
         hash = await sha256((S.idType + ':' + parsed.fields.idNumber).toUpperCase());
+        if (!isCurrent()) return;
         const accts = loadAccounts();
         const dup = loadRecords().find((r) => r.status === 'verified' && r.idNumberHash === hash && accts[r.username]);
-        if (dup) reasons.push('This ID has already been used to verify account "' + (dup.username || '—') + '".');
+        if (dup || remoteIdHashes.includes(hash)) reasons.push('This ID has already been used to verify an account.');
       }
 
       setScan('Finishing…', 98);
-      if (reasons.length && S.typeSwitch) reasons.unshift('Detected a ' + P.ID_TYPES[S.typeSwitch.to].label + ' (you selected ' + P.ID_TYPES[S.typeSwitch.from].label + '), so the ID type was changed to match.');
       if (reasons.length) return fail(reasons);
 
       S.idOk = true; S.idFields = parsed.fields; S.idDescriptor = idFace.descriptor; S.idNumberHash = hash;
@@ -471,6 +510,23 @@
     }
   }
 
+  function warnCategory(selected, detected) {
+    $('idvScan').outerHTML = `
+      <div class="idv-result bad" role="alert">
+        <h3>ID category does not match the photo</h3>
+        <p>You selected <b>${esc(P.ID_TYPES[selected].label)}</b>. The photo appears to show <b>${esc(P.ID_TYPES[detected].label)}</b>.</p>
+        <p>Confirm the detected category to scan this photo again, or choose a different photo.</p>
+      </div>
+      <div class="idv-actions">
+        <button id="idvUseDetected" type="button" class="btn-primary">Use ${esc(P.ID_TYPES[detected].label)}</button>
+        <button type="button" class="modal-close" onclick="idvRetryUpload()">Choose a different photo</button>
+        <button type="button" class="modal-close" onclick="idvCancel()">Cancel</button>
+      </div>`;
+    const button = $('idvUseDetected');
+    button.addEventListener('click', () => { S.idType = detected; go(2); });
+    button.focus();
+  }
+
   function scanSucceeded() {
     const f = S.idFields, type = P.ID_TYPES[S.idType];
     const rows = ['name', 'dob', 'address', 'idNumber', 'expiry']
@@ -478,7 +534,7 @@
       .map((k) => `<tr><th>${P.FIELD_LABELS[k]}</th><td>${esc(f[k] || '—')}</td><td class="ok">✓</td></tr>`).join('');
     $('idvScan').outerHTML = `
       <div class="idv-result ok"><div class="big">✓</div><h3>ID scanned successfully</h3>
-        <p class="hint-text"><b>Recognised as: ${esc(type.label)}</b>${S.typeSwitch ? ' (you selected ' + esc(P.ID_TYPES[S.typeSwitch.from].label + '; the ID type was updated automatically') + ')' : ''}</p>
+        <p class="hint-text"><b>Recognised as: ${esc(type.label)}</b></p>
         <p class="hint-text">OCR confidence ${S.ocrConf}% · all required details are readable · portrait found.</p></div>
       <table class="idv-table"><tbody>${rows}</tbody></table>
       <p class="hint-text">You can review and correct these details later. Next: face registration with your camera.</p>
@@ -558,6 +614,8 @@
 
   async function startFaceCapture() {
     S.descriptors = {}; S.forcedSteps = []; S.captureDone = false;
+    const current = S, attempt = ++S.loopToken;
+    const stillCapturing = () => S === current && S.step === 3 && S.loopToken === attempt;
     const camErr = $('idvCamErr');
     $('idvRestartCap').addEventListener('click', () => { if (S) { stopCamera(); render(); } });
     $('idvForce').addEventListener('click', () => { if (S) S.forceNow = true; });
@@ -565,16 +623,15 @@
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('This browser cannot access the camera. Use Chrome or Edge over https:// or localhost.');
       banner('Loading face models…');
       await ensureModels();
-      if (!S || S.step !== 3) return;
+      if (!stillCapturing()) return;
       banner('Requesting camera access…');
       const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
-      if (!S || S.step !== 3) { stream.getTracks().forEach((t) => t.stop()); return; }
+      if (!stillCapturing()) { stream.getTracks().forEach((t) => t.stop()); return; }
       S.stream = stream;
       const video = $('idvVideo');
       video.srcObject = stream;
       await video.play().catch(() => {});
-      const token = ++S.loopToken;
-      captureLoop(token);
+      if (stillCapturing()) captureLoop(attempt);
     } catch (e) {
       const name = e && e.name;
       let msg = (e && e.message) || 'Camera error.';
@@ -884,7 +941,8 @@
 
   async function submitInfo(e) {
     e.preventDefault();
-    if (!S || !S.idOk || !S.faceOk) return;   // gate re-checked at submit time
+    if (!S || !S.idOk || !S.faceOk || !canVerify(S.target) || !checkExpiry()) return;
+    const current = S, active = session;
     const err = $('pfErr'); err.hidden = true;
     const bad = (m) => { err.textContent = m; err.hidden = false; };
     const v = (id) => ($(id) ? $(id).value.trim() : '');
@@ -901,7 +959,10 @@
     if (info.expiry && new Date(info.expiry + 'T23:59:59') < new Date()) return bad('The expiration date shows this ID has expired.');
     const accounts = loadAccounts();
     if (!existing) {
-      if (!user || user.length < 2) return bad('Username is required.');
+      if (!/^[a-z0-9_.-]{2,40}$/.test(user) || ['__proto__', 'constructor', 'prototype'].includes(user)) {
+        return bad('Use 2–40 letters, numbers, dots, underscores or hyphens for the username.');
+      }
+      if (!['owner', 'co_owner', 'staff'].includes(role)) return bad('Choose a valid role.');
       if (accounts[user]) return bad('Username already exists.');
       const pol = validatePasswordPolicy(pass); if (pol) return bad(pol);
       if (email && !isValidGmail(email)) return bad('Gmail must end with @gmail.com');
@@ -929,7 +990,9 @@
       name: role === 'owner' ? 'Owner' : role === 'co_owner' ? 'Co-owner' : 'Staff',
       email: email || ''
     }, faceFields);
-    saveAccounts(accounts);
+    if (session !== active || S !== current) return;
+    if (!await saveAccounts(accounts, user, { verification: rec })) return bad('Could not save the account.');
+    if (session !== active || S !== current) return;
     saveRecord(rec);
     S.record = rec; S.finalized = true;
     go(6);
@@ -987,11 +1050,17 @@
     const b = $('idvDoneBtn'); if (b) b.disabled = false; const h = $('idvDoneHint'); if (h) h.hidden = true;
   };
 
-  window.idvDone = function () {
+  window.idvDone = async function () {
     if (S && S.record && S.record.status === 'verified') {
       if (!S.loginChoice) return;
       const accounts = loadAccounts(), a = accounts[S.record.username];
-      if (a) { a.faceLogin = S.loginChoice === 'face'; saveAccounts(accounts); }
+      if (!canVerify(S.target)) return;
+      const current = S;
+      if (a) {
+        a.faceLogin = S.loginChoice === 'face';
+        if (!await saveAccounts(accounts, S.record.username)) return;
+      }
+      if (current !== S) return;
     }
     window.idvCancel(true);
     if (typeof renderAccountsTable === 'function') renderAccountsTable();
@@ -1027,10 +1096,7 @@
   function saveRecord(rec) {
     const list = loadRecords(); list.unshift(rec);
     localStorage.setItem('at_verifications', JSON.stringify(list.slice(0, 500)));
-    if (typeof API_BASE !== 'undefined' && API_BASE) {
-      fetch(API_BASE + '/api/verifications', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(rec) }).catch(() => {});
-    }
-    if (typeof pushFullState === 'function') pushFullState();
+    if (sharedMode && rec.status === 'failed') sharedWrite('/api/verifications', rec).catch(() => {});
   }
 
   window.renderVerificationLog = function () {
@@ -1064,6 +1130,8 @@
 
   // Esc key handled here for this dialog (app.js ignores it)
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && S && $('idvModal').classList.contains('show')) window.idvCancel();
+    if (e.key !== 'Escape' || !S || !$('idvModal').classList.contains('show')) return;
+    if ($('camModal')?.classList.contains('show')) $('camCancel').click();
+    else window.idvCancel();
   });
 })();

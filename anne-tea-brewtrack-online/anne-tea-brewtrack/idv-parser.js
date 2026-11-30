@@ -67,7 +67,7 @@
   // ignoring line breaks, punctuation and case) or a number pattern. Scores add up per type.
   const SIGNALS = {
     philsys: [
-      ['PAMBANSANG PAGKAKAKILANLAN', 3], ['PHILIPPINE IDENTIFICATION CARD', 3], ['PHILSYS', 3], ['PHILIPPINE STATISTICS AUTHORITY', 2],
+      ['PAMBANSANG PAGKAKAKILANLAN', 3], ['PHILIPPINE IDENTIFICATION CARD', 3], ['PHILSYS', 3], ['PHILID', 3], ['PHILIPPINE STATISTICS AUTHORITY', 2],
       ['REPUBLIKA NG PILIPINAS', 1], ['REPUBLIC OF THE PHILIPPINES', 1], ['MGA PANGALAN', 1], ['PETSA NG KAPANGANAKAN', 1], ['APELYIDO', 1], ['TIRAHAN', 0.75], ['PCN', 1]
     ],
     driver: [
@@ -123,12 +123,12 @@
   const MATCH_MIN = 2.5;   // enough evidence that the card is this type
 
   function scoreTypes(text) {
-    const words = normWords(text), raw = String(text || '').toUpperCase().replace(/O/g, '0');
+    const words = normWords(text), raw = String(text || '').toUpperCase();
     const scores = {};
     Object.keys(ID_TYPES).forEach((k) => {
       let sc = 0;
       (SIGNALS[k] || []).forEach(([p, w]) => { if (hasPhrase(words, p)) sc += w; });
-      let best = 0; (NUMBER_SIGNALS[k] || []).forEach(([re, w]) => { if (re.test(raw)) best = Math.max(best, w); });
+      let best = 0; (NUMBER_SIGNALS[k] || []).forEach(([re, w]) => { if (re.test(raw) || re.test(fixDigits(raw))) best = Math.max(best, w); });
       scores[k] = Math.round((sc + best) * 100) / 100;
     });
     return scores;
