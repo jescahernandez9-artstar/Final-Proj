@@ -582,7 +582,8 @@ function updateRestockUi() {
   addEl.closest('.field').classList.toggle('is-off', reason === 'waste');
   const needExp = reason !== 'waste';
   byId('restockExpiryWrap').hidden = !needExp;
-  byId('restockExpiry').required = needExp; byId('restockExpiry').min = dir === 'add' ? todayStr() : '';
+  { const ex = byId('restockExpiry'), mn = dir === 'add' ? todayStr() : '';   // only touch the attributes when they really change, otherwise the browser resets the date field while typing
+    if (ex.required !== needExp) ex.required = needExp; if ((ex.getAttribute('min') || '') !== mn) { if (mn) ex.min = mn; else ex.removeAttribute('min'); } }
   byId('restockExpStar').hidden = !needExp;
   byId('restockNotes').required = reason === 'adjustment';
   byId('restockNotesStar').hidden = reason !== 'adjustment';
@@ -606,7 +607,7 @@ function fillRestockSelect() {
     form._wired = true;
     ['restockItem', 'restockAddQty', 'restockRemoveQty', 'restockReason', 'restockNotes'].forEach((id) => byId(id).addEventListener('input', updateRestockUi));
     byId('restockReason').addEventListener('change', updateRestockUi);
-    byId('restockExpiry').addEventListener('input', updateRestockUi);
+    byId('restockExpiry').addEventListener('change', updateRestockUi);   // not 'input': refreshing mid-typing was resetting the date field
     byId('restockItem').addEventListener('change', () => { const r = resolveIngredient(byId('restockItem').value); if (r) byId('restockItem').value = r; updateRestockUi(); });
     attachIngCombo(byId('restockItem'));
     form._picker = initPhotoPicker('restockPhotoPicker');
@@ -896,7 +897,7 @@ function checkLowStockNotify() {
       const sig = sigOf(out);
       ot.textContent = 'Out of stock: ' + out.slice(0, 4).map(([n]) => n).join(' · ') + (out.length > 4 ? ' · +' + (out.length - 4) + ' more' : '') + ' — tap to restock';
       ob.hidden = outDismissedSig === sig;
-      if (outToastSig !== sig) { outToastSig = sig; toast(out.length + ' item(s) OUT OF STOCK: ' + out.slice(0, 3).map(([n]) => n).join(', ') + (out.length > 3 ? '…' : ''), 'out'); }
+      if (outToastSig !== sig) { outToastSig = sig; playAlertSound('out'); }   // banner only — no duplicate pop-up
     }
   }
   const banner = byId('lowStockBanner'), text = byId('lowStockBannerText');
@@ -906,7 +907,7 @@ function checkLowStockNotify() {
       const sig = sigOf(low);
       text.textContent = 'Low stock: ' + low.slice(0, 4).map(([n, q]) => n + ' (' + q + ')').join(' · ') + (low.length > 4 ? ' · +' + (low.length - 4) + ' more' : '') + ' — tap to open';
       banner.hidden = lowDismissedSig === sig;
-      if (lowToastSig !== sig) { lowToastSig = sig; toast(low.length + ' item(s) low on stock (below ' + STOCK_FLOOR + ') — open Inventory', 'low'); }
+      if (lowToastSig !== sig) { lowToastSig = sig; playAlertSound('low'); }   // banner only — no duplicate pop-up
     }
   }
   checkExpiryNotify();
@@ -921,7 +922,7 @@ function checkExpiryNotify() {
   const bits = expiring.slice(0, 3).map((p) => { const tag = p.kind === 'ingredient' ? ' [stock]' : ''; return p.name + tag + (p.daysLeft < 0 ? ' (EXPIRED)' : p.daysLeft === 0 ? ' (today)' : ' (' + p.daysLeft + 'd)'); });
   text.textContent = 'Expiring soon: ' + bits.join(' · ') + (expiring.length > 3 ? ' +' + (expiring.length - 3) + ' more' : '') + ' — tap to view';
   banner.hidden = expDismissedSig === sig;
-  if (expToastSig !== sig) { expToastSig = sig; toast(expiring.length + ' item(s) expired or expire within 5 days', 'exp'); }
+  if (expToastSig !== sig) { expToastSig = sig; playAlertSound('exp'); }   // banner only — no duplicate pop-up
   layoutBanners();
 }
 function dismissExpiryBanner() { expDismissedSig = getExpiringProducts().map((p) => p.kind + ':' + p.name).sort().join('|'); const b = byId('expiryBanner'); if (b) b.hidden = true; layoutBanners(); }

@@ -190,7 +190,7 @@ function startSession(user, account) {
     expires: Date.now() + 8 * 60 * 60 * 1000
   };
   saveSession();
-  toast('Welcome, ' + (account.name || user), 'ok');
+  toast('Welcome, ' + (account.name || user), 'ok', { duration: 3000 });
   enterApp();
 }
 

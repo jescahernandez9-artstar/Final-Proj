@@ -310,6 +310,13 @@
     } finally { await worker.terminate(); }
   }
 
+  function rotateCanvas(src, deg) {
+    const swap = deg === 90 || deg === 270, c = document.createElement('canvas');
+    c.width = swap ? src.height : src.width; c.height = swap ? src.width : src.height;
+    const ctx = c.getContext('2d'); ctx.translate(c.width / 2, c.height / 2); ctx.rotate(deg * Math.PI / 180);
+    ctx.drawImage(src, -src.width / 2, -src.height / 2); return c;
+  }
+
   async function detectIdFace(canvas) {
     const tries = [0, 90, 270, 180];
     for (const deg of tries) {
@@ -345,24 +352,50 @@
       let r1 = await ocrOnce(prepared, 11, 'Reading text (pass 1)…', 15, 35);
       if (!S) return;
       let text = r1.text, conf = r1.conf;
+      // Work out which ID the card really is. If the user picked the wrong type and we are confident, switch to the right one.
+      const note = { from: '', to: '' };
+      const settleType = (txt) => {
+        const det = P.detectType(txt), sel = S.idType, selScore = det.scores[sel] || 0;
+        if (det.best && det.best !== sel && selScore < P.MATCH_MIN && det.score - selScore >= 1.5) { note.from = note.from || sel; note.to = det.best; S.idType = det.best; }
+        return det;
+      };
+      settleType(text);
       let parsed = P.parseID(text, S.idType);
       let check = P.validateExtraction(S.idType, parsed.fields);
       if (!check.ok && check.missing.length) {
         setScan('Some fields missing — trying a second pass…', 52);
         const r2 = await ocrOnce(prepared, 6, 'Reading text (pass 2)…', 52, 28);
         if (!S) return;
-        const parsed2 = P.mergeParsed(parsed, P.parseID(r2.text, S.idType));
-        const check2 = P.validateExtraction(S.idType, parsed2.fields);
-        parsed = parsed2; check = check2; text = text + '\n' + r2.text;
-        conf = Math.max(conf, r2.conf);
+        text = text + '\n' + r2.text; conf = Math.max(conf, r2.conf);
+        settleType(text);
+        parsed = P.mergeParsed(P.parseID(text.split('\n').slice(0, r1.text.split('\n').length).join('\n'), S.idType), P.parseID(r2.text, S.idType));
+        check = P.validateExtraction(S.idType, parsed.fields);
       }
+      // Nothing recognisable? The photo may be sideways or upside down — try rotating it.
+      if (!P.detectType(text).best) {
+        for (const deg of [90, 270, 180]) {
+          setScan('Card not recognised — trying the photo rotated ' + deg + '°…', 70);
+          const rr = await ocrOnce(rotateCanvas(prepared, deg), 11, 'Reading rotated photo…', 70, 12);
+          if (!S) return;
+          if (P.detectType(rr.text).best) {
+            text = rr.text; conf = Math.max(conf, rr.conf); settleType(text);
+            parsed = P.parseID(text, S.idType); check = P.validateExtraction(S.idType, parsed.fields); break;
+          }
+        }
+      }
+      S.typeSwitch = note.to ? { from: note.from, to: note.to } : null;
       S.ocrConf = Math.round(conf);
 
       const reasons = [];
       const alnum = text.replace(/[^A-Za-z0-9]/g, '').length;
       if (alnum < 25 || conf < 30) reasons.push('The ID text is unreadable (OCR confidence ' + Math.round(conf) + '%). Retake the photo with less glare and better focus.');
       else {
-        if (!parsed.typeMatch) reasons.push('This does not look like a ' + P.ID_TYPES[S.idType].label + '. Check the selected ID type or upload the correct side of the ID.');
+        if (!parsed.typeMatch) {
+          const det = P.detectType(text), want = P.ID_TYPES[S.idType];
+          reasons.push('This does not look like a ' + want.label + '.' + (det.best && det.best !== S.idType
+            ? ' It looks like a ' + P.ID_TYPES[det.best].label + ' — choose that ID type and scan again.'
+            : ' Upload the front of the card showing ' + want.hint + ', upright and sharp, without glare.'));
+        }
         check.missing.forEach((k) => reasons.push(P.FIELD_LABELS[k] + ' is missing or unreadable.'));
         check.problems.forEach((p) => reasons.push(p));
       }
@@ -383,6 +416,7 @@
       }
 
       setScan('Finishing…', 98);
+      if (reasons.length && S.typeSwitch) reasons.unshift('Detected a ' + P.ID_TYPES[S.typeSwitch.to].label + ' (you selected ' + P.ID_TYPES[S.typeSwitch.from].label + '), so the ID type was changed to match.');
       if (reasons.length) return fail(reasons);
 
       S.idOk = true; S.idFields = parsed.fields; S.idDescriptor = idFace.descriptor; S.idNumberHash = hash;
@@ -400,6 +434,7 @@
       .map((k) => `<tr><th>${P.FIELD_LABELS[k]}</th><td>${esc(f[k] || '—')}</td><td class="ok">✓</td></tr>`).join('');
     $('idvScan').outerHTML = `
       <div class="idv-result ok"><div class="big">✓</div><h3>ID scanned successfully</h3>
+        <p class="hint-text"><b>Recognised as: ${esc(type.label)}</b>${S.typeSwitch ? ' (you selected ' + esc(P.ID_TYPES[S.typeSwitch.from].label + '; the ID type was updated automatically') + ')' : ''}</p>
         <p class="hint-text">OCR confidence ${S.ocrConf}% · all required details are readable · portrait found.</p></div>
       <table class="idv-table"><tbody>${rows}</tbody></table>
       <p class="hint-text">You can review and correct these details later. Next: face registration with your camera.</p>

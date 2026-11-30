@@ -15,6 +15,7 @@
     philsys: {
       label: 'Philippine National ID (PhilSys)',
       short: 'National ID',
+      hint: 'Philippine Identification Card / Pambansang Pagkakakilanlan, with the 16-digit card number',
       required: ['name', 'dob', 'idNumber', 'address'],
       hasExpiry: false,
       keywords: ['PHILIPPINE IDENTIFICATION', 'PAMBANSANG', 'PHILSYS', 'REPUBLIKA NG PILIPINAS', 'REPUBLIC OF THE PHILIPPINES'],
@@ -24,6 +25,7 @@
     driver: {
       label: "Driver's License (LTO)",
       short: "Driver's License",
+      hint: "Land Transportation Office / Driver's License, with the license number",
       required: ['name', 'dob', 'idNumber', 'address', 'expiry'],
       hasExpiry: true,
       keywords: ['LAND TRANSPORTATION', 'DRIVER', 'LICENSE', 'LICENCE', 'LTO'],
@@ -33,6 +35,7 @@
     passport: {
       label: 'Philippine Passport',
       short: 'Passport',
+      hint: 'the Passport photo page with the name and passport number',
       required: ['name', 'dob', 'idNumber', 'expiry'],
       hasExpiry: true,
       keywords: ['PASSPORT', 'PASAPORTE'],
@@ -42,13 +45,104 @@
     umid: {
       label: 'UMID (Unified Multi-Purpose ID)',
       short: 'UMID',
+      hint: 'Unified Multi-Purpose ID / CRN number',
       required: ['name', 'dob', 'idNumber'],
       hasExpiry: false,
-      keywords: ['UNIFIED MULTI', 'UMID', 'SOCIAL SECURITY', 'GSIS', 'PHILHEALTH', 'PAG-IBIG'],
+      keywords: ['UNIFIED MULTI', 'UMID', 'SOCIAL SECURITY', 'GSIS'],
       numRe: /\b[\dO]{4}[\s-]?[\dO]{7}[\s-]?[\dO]\b/,
       format: (s) => { const d = fixDigits(s).replace(/\D/g, ''); return d.length === 12 ? `${d.slice(0, 4)}-${d.slice(4, 11)}-${d.slice(11)}` : s; }
+    },
+    philhealth: {
+      label: 'PhilHealth ID',
+      short: 'PhilHealth ID',
+      hint: 'PhilHealth and the PIN number (12 digits)',
+      required: ['name', 'dob', 'idNumber'],
+      hasExpiry: false,
+      keywords: ['PHILHEALTH', 'PHILIPPINE HEALTH INSURANCE'],
+      numRe: /\b[\dO]{2}[\s-]?[\dO]{9}[\s-]?[\dO]\b/,
+      format: (s) => { const d = fixDigits(s).replace(/\D/g, ''); return d.length === 12 ? `${d.slice(0, 2)}-${d.slice(2, 11)}-${d.slice(11)}` : s; }
     }
   };
+
+  // ---------- ID TYPE DETECTION (tolerant of OCR mistakes) ----------
+  // Each type has evidence signals. A signal is a phrase (matched word by word, allowing a few wrong letters,
+  // ignoring line breaks, punctuation and case) or a number pattern. Scores add up per type.
+  const SIGNALS = {
+    philsys: [
+      ['PAMBANSANG PAGKAKAKILANLAN', 3], ['PHILIPPINE IDENTIFICATION CARD', 3], ['PHILSYS', 3], ['PHILIPPINE STATISTICS AUTHORITY', 2],
+      ['REPUBLIKA NG PILIPINAS', 1], ['REPUBLIC OF THE PHILIPPINES', 1], ['MGA PANGALAN', 1], ['PETSA NG KAPANGANAKAN', 1], ['APELYIDO', 1], ['TIRAHAN', 0.75], ['PCN', 1]
+    ],
+    driver: [
+      ['LAND TRANSPORTATION OFFICE', 3], ['DRIVERS LICENSE', 3], ['DRIVER LICENSE', 3], ['LTO', 1.5], ['NON PROFESSIONAL', 2], ['PROFESSIONAL', 1],
+      ['LICENSE NO', 2], ['RESTRICTIONS', 1], ['CONDITIONS', 1], ['DL CODES', 1.5], ['DEPARTMENT OF TRANSPORTATION', 1.5]
+    ],
+    passport: [
+      ['PASSPORT', 3], ['PASAPORTE', 3], ['P PHL', 4], ['PHL', 1], ['PASSPORT NO', 2], ['PLACE OF BIRTH', 0.5], ['DEPARTMENT OF FOREIGN AFFAIRS', 2]
+    ],
+    umid: [
+      ['UNIFIED MULTI PURPOSE', 3], ['UMID', 3], ['SOCIAL SECURITY SYSTEM', 2.5], ['SSS', 1.5], ['GSIS', 2.5], ['GOVERNMENT SERVICE INSURANCE', 2.5], ['CRN', 2], ['COMMON REFERENCE NUMBER', 3]
+    ],
+    philhealth: [
+      ['PHILHEALTH', 3], ['PHILIPPINE HEALTH INSURANCE', 3], ['HEALTH INSURANCE CORPORATION', 2.5], ['PHILHEALTH IDENTIFICATION', 2], ['PIN', 1], ['MEMBER', 0.5]
+    ]
+  };
+  // Number patterns. "plain" = digits with no separators (ambiguous between UMID and PhilHealth), so it scores less.
+  const NUMBER_SIGNALS = {
+    philsys:    [[/\b\d{4}[\s-]\d{4}[\s-]\d{4}[\s-]\d{4}\b/, 3], [/\b\d{16}\b/, 2]],
+    driver:     [[/\b[A-Z]\d{2}[\s-]\d{2}[\s-]\d{6}\b/, 3]],
+    passport:   [[/\b[A-Z]\d{7}[A-Z]\b/, 2.5]],
+    umid:       [[/\b\d{4}[\s-]\d{7}[\s-]\d\b/, 3], [/\b\d{12}\b/, 0.75]],
+    philhealth: [[/\b\d{2}[\s-]\d{9}[\s-]\d\b/, 3], [/\b\d{12}\b/, 0.75]]
+  };
+
+  const fold = (w) => w.replace(/0/g, 'O').replace(/1/g, 'I').replace(/5/g, 'S').replace(/8/g, 'B');
+  function normWords(text) {
+    return String(text || '').toUpperCase().replace(/[’'`´]/g, '').replace(/[^A-Z0-9]+/g, ' ').trim().split(' ').filter(Boolean).map(fold);
+  }
+  function editDistance(a, b, max) {
+    if (Math.abs(a.length - b.length) > max) return max + 1;
+    let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+    for (let i = 1; i <= a.length; i++) {
+      const cur = [i]; let rowMin = i;
+      for (let j = 1; j <= b.length; j++) {
+        cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+        if (cur[j] < rowMin) rowMin = cur[j];
+      }
+      if (rowMin > max) return max + 1;
+      prev = cur;
+    }
+    return prev[b.length];
+  }
+  function tokenTolerance(t) { return t.length <= 3 ? 0 : t.length <= 6 ? 1 : Math.floor(t.length * 0.25); }
+  function hasToken(words, token) {
+    const tol = tokenTolerance(token);
+    return words.some((w) => w === token || (tol > 0 && editDistance(w, token, tol) <= tol));
+  }
+  function hasPhrase(words, phrase) {
+    const toks = phrase.split(' ').map(fold);
+    if (toks.length === 1) return hasToken(words, toks[0]);
+    const need = toks.length === 2 ? 2 : Math.ceil(toks.length * 0.66);
+    return toks.filter((t) => hasToken(words, t)).length >= need;
+  }
+  const MATCH_MIN = 2.5;   // enough evidence that the card is this type
+
+  function scoreTypes(text) {
+    const words = normWords(text), raw = String(text || '').toUpperCase().replace(/O/g, '0');
+    const scores = {};
+    Object.keys(ID_TYPES).forEach((k) => {
+      let sc = 0;
+      (SIGNALS[k] || []).forEach(([p, w]) => { if (hasPhrase(words, p)) sc += w; });
+      let best = 0; (NUMBER_SIGNALS[k] || []).forEach(([re, w]) => { if (re.test(raw)) best = Math.max(best, w); });
+      scores[k] = Math.round((sc + best) * 100) / 100;
+    });
+    return scores;
+  }
+  // Which ID does this text look like? { best, score, runnerUp, scores }
+  function detectType(text) {
+    const scores = scoreTypes(text);
+    const ranked = Object.entries(scores).sort((a, b) => b[1] - a[1]);
+    return { best: ranked[0][1] >= MATCH_MIN ? ranked[0][0] : '', score: ranked[0][1], runnerUp: ranked[1][1], scores };
+  }
 
   const FIELD_LABELS = {
     name: 'Full Name', dob: 'Date of Birth', address: 'Address',
@@ -125,7 +219,7 @@
     dob: /(?:petsa\s*ng\s*kapanganakan\s*\/?\s*)?(?:date\s*of\s*birth|birth\s*date|birthdate)|petsa\s*ng\s*kapanganakan|\bdob\b/i,
     address: /(?:tirahan\s*\/?\s*)?address|tirahan/i,
     expiry: /(?:expir\w*\s*date|date\s*of\s*expiry|valid\s*until|expiration)|\bexpiry\b|\bexpires?\b/i,
-    idno: /(?:licen[sc]e\s*(?:no|number)\.?|passport\s*(?:no|number)\.?|id\s*(?:no|number)\.?|\bcrn\b|\bpcn\b|card\s*(?:no|number)\.?)/i,
+    idno: /(?:licen[sc]e\s*(?:no|number)\.?|passport\s*(?:no|number)\.?|id\s*(?:no|number)\.?|\bcrn\b|\bpcn\b|\bpin\b|\bph?ilhealth\s*(?:no|number)\.?|card\s*(?:no|number)\.?)/i,
     fullname: /(?:full\s*name|\bname\b)/i
   };
   const OTHER_LABELS = '\\bsex\\b|nationality|blood\\s*type|date\\s*of\\s*issue|place\\s*of\\s*birth|agency\\s*code|eyes?\\s*colou?r|\\bheight\\b|\\bweight\\b|restrictions|conditions|signature|marital\\s*status|citizenship|authority';
@@ -235,6 +329,12 @@
       }
     }
 
+    if (!f.name) {   // unlabelled name line (PhilHealth / UMID cards): ALL-CAPS words, not a heading
+      const HEAD = /REPUBLI|PHILIPPINE|PILIPINAS|HEALTH|INSURANCE|CORPORATION|IDENTIFICATION|CARD|SOCIAL|SECURITY|SYSTEM|UNIFIED|MULTI|PURPOSE|MEMBER|SIGNATURE|PASSPORT|LICEN|TRANSPORT|OFFICE|PAMBANSANG|PAGKAKAKILANLAN|GOVERNMENT|SERVICE|NUMBER|PIN\b|CRN|DATE|BIRTH|ADDRESS|SEX|NAME/i;
+      const cand = lines.find((l) => /^[A-ZÑ][A-ZÑ.'\- ]{4,}$/.test(l) && l.split(' ').filter((w) => w.length > 1).length >= 2 && l.split(' ').length <= 5 && !HEAD.test(l));
+      if (cand) { const w = cand.trim(); f.name = w.includes(',') ? w.split(',').reverse().map(cleanName).join(' ') : cleanName(w); }
+    }
+
     // DATES
     const allDates = findDates(text);
     const dobLabel = findDates(labelValue(lines, LABELS.dob))[0];
@@ -278,15 +378,16 @@
 
     if (f.name) f.name = titleCase(f.name);
     // Does the text look like the ID type the user selected?
-    const typeMatch = type.keywords.some((k) => upper.includes(k)) || type.numRe.test(upper);
-    return { fields: f, typeMatch, lines };
+    const det = detectType(text);
+    const typeMatch = det.scores[typeKey] >= MATCH_MIN;
+    return { fields: f, typeMatch, lines, detected: det };
   }
 
   // Combine the results of two OCR passes field by field (first pass wins; second fills the gaps)
   function mergeParsed(a, b) {
     const f = {};
     Object.keys(a.fields).forEach((k) => { f[k] = a.fields[k] || b.fields[k] || ''; });
-    return { fields: f, typeMatch: a.typeMatch || b.typeMatch, lines: a.lines.concat(b.lines) };
+    return { fields: f, typeMatch: a.typeMatch || b.typeMatch, lines: a.lines.concat(b.lines), detected: detectType(a.lines.concat(b.lines).join('\n')) };
   }
 
   // ---------- Completeness / validity check ----------
@@ -321,7 +422,7 @@
 
   root.IDVParser = {
     ID_TYPES, FIELD_LABELS, parseID, mergeParsed, validateExtraction, findDates,
-    computeAge, titleCase, maskId, cleanLines, parseMRZ
+    computeAge, titleCase, maskId, cleanLines, parseMRZ, detectType, scoreTypes, MATCH_MIN
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = root.IDVParser;
 })(typeof window !== 'undefined' ? window : globalThis);
