@@ -127,8 +127,9 @@ body:has(#loginScreen.active) .theme-toggle { display: flex; }
 
 /* ---------- Toasts ---------- */
 .toast-wrap {
-  position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%); z-index: 400;
-  display: flex; flex-direction: column-reverse; gap: 8px; width: min(380px, calc(100vw - 32px));
+  /* top-right, just under the top bar (and any alert banners), so customers and staff see it right away */
+  position: fixed; top: calc(var(--banner-h, 0px) + 70px); right: 16px; z-index: 400;
+  display: flex; flex-direction: column; gap: 8px; width: min(400px, calc(100vw - 32px));
   pointer-events: none;
 }
 .toast {
@@ -137,6 +138,7 @@ body:has(#loginScreen.active) .theme-toggle { display: flex; }
   padding: 11px 12px 11px 14px; border-radius: 12px;
   font-size: .88rem; box-shadow: var(--shadow);
   animation: slideIn .28s cubic-bezier(.2,.9,.3,1.2);
+  font-size: .95rem; line-height: 1.35;
   display: flex; align-items: center; gap: 10px;
   border-left: 4px solid var(--info);
   transition: opacity .3s, transform .3s;
@@ -152,8 +154,10 @@ body:has(#loginScreen.active) .theme-toggle { display: flex; }
   padding: 6px 10px; font-weight: 700; font-size: .8rem; cursor: pointer;
 }
 .toast .t-act:hover { background: rgba(255,255,255,.22); }
-.toast.leaving { opacity: 0; transform: translateY(12px); }
-@keyframes slideIn { from { transform: translateY(20px); opacity: 0; } to { transform: none; opacity: 1; } }
+.toast.leaving { opacity: 0; transform: translateX(24px); }
+.toast.err, .toast.out { border-left-width: 6px; box-shadow: 0 0 0 2px rgba(239,106,94,.55), 0 12px 28px rgba(0,0,0,.35); }
+.toast.err .t-msg, .toast.out .t-msg { font-weight: 700; }
+@keyframes slideIn { from { transform: translateX(40px); opacity: 0; } to { transform: none; opacity: 1; } }
 
 /* ---------- Shared form controls ---------- */
 .field { text-align: left; margin-bottom: 14px; position: relative; }
@@ -761,7 +765,7 @@ body:has(#loginScreen.active) .low-stock-banner, body:has(#loginScreen.active) .
   .ticket-chevron { display: inline-flex; transition: transform .3s; }
   .ticket.open .ticket-chevron { transform: rotate(180deg); }
   .brand-name { font-size: .9rem; }
-  .toast-wrap { bottom: 84px; }
+  .toast-wrap { top: calc(var(--banner-h, 0px) + 66px); right: 16px; left: 16px; width: auto; }
 }
 @media (max-width: 560px) {
   .kpi-row { grid-template-columns: 1fr; }

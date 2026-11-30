@@ -45,22 +45,20 @@
     umid: {
       label: 'UMID (Unified Multi-Purpose ID)',
       short: 'UMID',
-      hint: 'Unified Multi-Purpose ID / CRN number',
+      hint: 'Unified Multi-Purpose ID (UMID) with the 12-digit CRN number (this also covers SSS / GSIS / PhilHealth-issued UMID cards)',
       required: ['name', 'dob', 'idNumber'],
       hasExpiry: false,
-      keywords: ['UNIFIED MULTI', 'UMID', 'SOCIAL SECURITY', 'GSIS'],
-      numRe: /\b[\dO]{4}[\s-]?[\dO]{7}[\s-]?[\dO]\b/,
-      format: (s) => { const d = fixDigits(s).replace(/\D/g, ''); return d.length === 12 ? `${d.slice(0, 4)}-${d.slice(4, 11)}-${d.slice(11)}` : s; }
-    },
-    philhealth: {
-      label: 'PhilHealth ID',
-      short: 'PhilHealth ID',
-      hint: 'PhilHealth and the PIN number (12 digits)',
-      required: ['name', 'dob', 'idNumber'],
-      hasExpiry: false,
-      keywords: ['PHILHEALTH', 'PHILIPPINE HEALTH INSURANCE'],
-      numRe: /\b[\dO]{2}[\s-]?[\dO]{9}[\s-]?[\dO]\b/,
-      format: (s) => { const d = fixDigits(s).replace(/\D/g, ''); return d.length === 12 ? `${d.slice(0, 2)}-${d.slice(2, 11)}-${d.slice(11)}` : s; }
+      keywords: ['UNIFIED MULTI', 'MULTI-PURPOSE', 'MULTIPURPOSE', 'UMID', 'SOCIAL SECURITY', 'GSIS', 'PHILHEALTH', 'PAG-IBIG'],
+      // CRN is 12 digits, normally 0000-0000000-0. OCR may drop/shift the dashes or split the digits with spaces,
+      // so accept 12 digit-like characters in loose groups (4-7-1) or the PhilHealth-style 2-9-1 grouping.
+      numRe: /(?<![\dO])(?:[\dO]{4}[\s\-.]{0,2}[\dO]{7}[\s\-.]{0,2}[\dO]|[\dO]{2}[\s\-.]{0,2}[\dO]{9}[\s\-.]{0,2}[\dO])(?![\dO])/,
+      format: (s) => {
+        const raw = String(s).toUpperCase();
+        const d = fixDigits(raw).replace(/\D/g, '');
+        if (d.length !== 12) return s;
+        if (/^\s*[\dO]{2}[\s\-.]+[\dO]{9}[\s\-.]+[\dO]\s*$/.test(raw)) return `${d.slice(0, 2)}-${d.slice(2, 11)}-${d.slice(11)}`;
+        return `${d.slice(0, 4)}-${d.slice(4, 11)}-${d.slice(11)}`;
+      }
     }
   };
 
@@ -80,19 +78,17 @@
       ['PASSPORT', 3], ['PASAPORTE', 3], ['P PHL', 4], ['PHL', 1], ['PASSPORT NO', 2], ['PLACE OF BIRTH', 0.5], ['DEPARTMENT OF FOREIGN AFFAIRS', 2]
     ],
     umid: [
-      ['UNIFIED MULTI PURPOSE', 3], ['UMID', 3], ['SOCIAL SECURITY SYSTEM', 2.5], ['SSS', 1.5], ['GSIS', 2.5], ['GOVERNMENT SERVICE INSURANCE', 2.5], ['CRN', 2], ['COMMON REFERENCE NUMBER', 3]
-    ],
-    philhealth: [
-      ['PHILHEALTH', 3], ['PHILIPPINE HEALTH INSURANCE', 3], ['HEALTH INSURANCE CORPORATION', 2.5], ['PHILHEALTH IDENTIFICATION', 2], ['PIN', 1], ['MEMBER', 0.5]
+      ['UNIFIED MULTI PURPOSE', 3], ['MULTI PURPOSE ID', 3], ['MULTIPURPOSE', 2.5], ['UMID', 3], ['SOCIAL SECURITY SYSTEM', 2.5], ['SSS', 1.5],
+      ['GSIS', 2.5], ['GOVERNMENT SERVICE INSURANCE', 2.5], ['CRN', 2], ['COMMON REFERENCE NUMBER', 3],
+      ['PHILHEALTH', 2.5], ['PHILIPPINE HEALTH INSURANCE', 2.5], ['PAG IBIG', 2], ['HOME DEVELOPMENT MUTUAL FUND', 2]
     ]
   };
-  // Number patterns. "plain" = digits with no separators (ambiguous between UMID and PhilHealth), so it scores less.
+  // Number patterns.
   const NUMBER_SIGNALS = {
     philsys:    [[/\b\d{4}[\s-]\d{4}[\s-]\d{4}[\s-]\d{4}\b/, 3], [/\b\d{16}\b/, 2]],
     driver:     [[/\b[A-Z]\d{2}[\s-]\d{2}[\s-]\d{6}\b/, 3]],
     passport:   [[/\b[A-Z]\d{7}[A-Z]\b/, 2.5]],
-    umid:       [[/\b\d{4}[\s-]\d{7}[\s-]\d\b/, 3], [/\b\d{12}\b/, 0.75]],
-    philhealth: [[/\b\d{2}[\s-]\d{9}[\s-]\d\b/, 3], [/\b\d{12}\b/, 0.75]]
+    umid:       [[/\b\d{4}[\s-]{0,2}\d{7}[\s-]{0,2}\d\b/, 3], [/\b\d{2}[\s-]\d{9}[\s-]\d\b/, 2.5], [/\b\d{12}\b/, 1.5]]
   };
 
   const fold = (w) => w.replace(/0/g, 'O').replace(/1/g, 'I').replace(/5/g, 'S').replace(/8/g, 'B');
@@ -179,9 +175,9 @@
     const found = [];
     const add = (idx, iso) => { if (iso && !found.some((f) => f.iso === iso)) found.push({ idx, iso }); };
     let m;
-    const reYMD = /\b(\d{4})[/\-.](\d{1,2})[/\-.](\d{1,2})\b/g;
+    const reYMD = /\b(\d{4})\s*[/\-.:]\s*(\d{1,2})\s*[/\-.:]\s*(\d{1,2})\b/g;
     while ((m = reYMD.exec(s))) add(m.index, validYMD(+m[1], +m[2], +m[3]));
-    const reMDY = /\b(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{4})\b/g;
+    const reMDY = /\b(\d{1,2})\s*[/\-.:]\s*(\d{1,2})\s*[/\-.:]\s*(\d{4})\b/g;
     while ((m = reMDY.exec(s))) {
       let a = +m[1], b = +m[2];
       if (a > 12 && b <= 12) { const t = a; a = b; b = t; } // DD/MM/YYYY
@@ -292,6 +288,24 @@
     return null;
   }
 
+  // Looks for a run of 12 digit-like characters (allowing dashes/spaces between groups) and converts look-alikes to digits.
+  function findLooseCRN(lines) {
+    const toDigit = { O: '0', Q: '0', D: '0', I: '1', L: '1', '|': '1', S: '5', B: '8', Z: '2', G: '6' };
+    const cands = lines.concat([lines.join(' ')]);
+    for (const line of cands) {
+      const re = /[0-9OQDILSBZG|][0-9OQDILSBZG|\s\-.]{10,24}[0-9OQDILSBZG|]/gi;
+      let m;
+      while ((m = re.exec(line.toUpperCase()))) {
+        const chunk = m[0];
+        const realDigits = (chunk.match(/\d/g) || []).length;
+        if (realDigits < 8) continue;           // must be mostly real digits so words are not misread as a number
+        const d = chunk.replace(/[\s\-.]/g, '').split('').map((c) => toDigit[c] || c).join('');
+        if (/^\d{12}$/.test(d)) return `${d.slice(0, 4)}-${d.slice(4, 11)}-${d.slice(11)}`;
+      }
+    }
+    return '';
+  }
+
   // ---------- Main parser ----------
   function parseID(rawText, typeKey) {
     const type = ID_TYPES[typeKey];
@@ -329,7 +343,7 @@
       }
     }
 
-    if (!f.name) {   // unlabelled name line (PhilHealth / UMID cards): ALL-CAPS words, not a heading
+    if (!f.name) {   // unlabelled name line (UMID cards): ALL-CAPS words, not a heading
       const HEAD = /REPUBLI|PHILIPPINE|PILIPINAS|HEALTH|INSURANCE|CORPORATION|IDENTIFICATION|CARD|SOCIAL|SECURITY|SYSTEM|UNIFIED|MULTI|PURPOSE|MEMBER|SIGNATURE|PASSPORT|LICEN|TRANSPORT|OFFICE|PAMBANSANG|PAGKAKAKILANLAN|GOVERNMENT|SERVICE|NUMBER|PIN\b|CRN|DATE|BIRTH|ADDRESS|SEX|NAME/i;
       const cand = lines.find((l) => /^[A-ZÑ][A-ZÑ.'\- ]{4,}$/.test(l) && l.split(' ').filter((w) => w.length > 1).length >= 2 && l.split(' ').length <= 5 && !HEAD.test(l));
       if (cand) { const w = cand.trim(); f.name = w.includes(',') ? w.split(',').reverse().map(cleanName).join(' ') : cleanName(w); }
@@ -341,6 +355,15 @@
     const now = new Date();
     if (dobLabel) f.dob = dobLabel;
     else {
+      // dates with no separators after a birth label, e.g. "DATE OF BIRTH 19990512"
+      const dl = lines.findIndex((l) => LABELS.dob.test(l));
+      if (dl >= 0) {
+        const m = (lines[dl] + ' ' + (lines[dl + 1] || '')).replace(/O/g, '0').match(/\b(\d{4})(\d{2})(\d{2})\b/);
+        const iso = m && validYMD(+m[1], +m[2], +m[3]);
+        if (iso) f.dob = iso;
+      }
+    }
+    if (!f.dob) {
       const plausible = allDates.filter((d) => { const a = computeAge(d, now); return a >= 5 && a <= 110; }).sort();
       if (plausible.length) f.dob = plausible[0];
     }
@@ -363,6 +386,11 @@
     else {
       const v = labelValue(lines, LABELS.idno).toUpperCase().replace(/[^A-Z0-9\- ]/g, '').trim();
       if (v.replace(/\D/g, '').length >= 6 || v.replace(/\s/g, '').length >= 8) f.idNumber = type.format(v);
+    }
+    // Last resort for UMID: OCR often turns digits into look-alike letters (I/l→1, S→5, B→8, Z→2) inside the number.
+    if (!f.idNumber && typeKey === 'umid') {
+      const crn = findLooseCRN(lines);
+      if (crn) f.idNumber = crn;
     }
 
     // PASSPORT MRZ fallback

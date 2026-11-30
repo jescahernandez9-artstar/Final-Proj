@@ -299,6 +299,32 @@
     return c;
   }
 
+  // High-contrast black/white version (local adaptive threshold) — helps with glare, shadows and faint print on laminated cards.
+  function binarizeForOCR(src) {
+    const w = src.width, h = src.height;
+    const c = document.createElement('canvas'); c.width = w; c.height = h;
+    const ctx = c.getContext('2d'); ctx.drawImage(src, 0, 0);
+    const img = ctx.getImageData(0, 0, w, h), d = img.data;
+    const integ = new Float64Array((w + 1) * (h + 1));
+    for (let y = 1; y <= h; y++) {
+      let row = 0;
+      for (let x = 1; x <= w; x++) { row += d[((y - 1) * w + (x - 1)) * 4]; integ[y * (w + 1) + x] = integ[(y - 1) * (w + 1) + x] + row; }
+    }
+    const r = Math.max(8, Math.round(Math.min(w, h) / 24));
+    for (let y = 0; y < h; y++) {
+      const y0 = Math.max(0, y - r), y1 = Math.min(h, y + r + 1);
+      for (let x = 0; x < w; x++) {
+        const x0 = Math.max(0, x - r), x1 = Math.min(w, x + r + 1);
+        const sum = integ[y1 * (w + 1) + x1] - integ[y0 * (w + 1) + x1] - integ[y1 * (w + 1) + x0] + integ[y0 * (w + 1) + x0];
+        const mean = sum / ((x1 - x0) * (y1 - y0)), i = (y * w + x) * 4;
+        const v = d[i] < mean * 0.9 ? 0 : 255;
+        d[i] = d[i + 1] = d[i + 2] = v;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+    return c;
+  }
+
   async function ocrOnce(canvas, psm, label, base, span) {
     const worker = await Tesseract.createWorker('eng', 1, {
       logger: (m) => { if (m.status === 'recognizing text') setScan(label + ' ' + Math.round(m.progress * 100) + '%', base + m.progress * span); }
@@ -370,6 +396,24 @@
         settleType(text);
         parsed = P.mergeParsed(P.parseID(text.split('\n').slice(0, r1.text.split('\n').length).join('\n'), S.idType), P.parseID(r2.text, S.idType));
         check = P.validateExtraction(S.idType, parsed.fields);
+      }
+      // Still missing something? Third pass on a high-contrast copy of the photo, then fill only the gaps.
+      if (!check.ok && check.missing.length) {
+        setScan('Still missing details — trying a sharper copy of the photo…', 60);
+        try {
+          const bin = binarizeForOCR(prepared);
+          const r3 = await ocrOnce(bin, 6, 'Reading text (pass 3)…', 60, 10);
+          if (!S) return;
+          const r4 = await ocrOnce(bin, 11, 'Reading text (pass 4)…', 70, 10);
+          if (!S) return;
+          text = text + '\n' + r3.text + '\n' + r4.text; conf = Math.max(conf, r3.conf, r4.conf);
+          settleType(text);
+          const p3 = P.parseID(r3.text, S.idType), p4 = P.parseID(r4.text, S.idType);
+          parsed = P.mergeParsed(P.mergeParsed(parsed, p3), p4);
+          // Fields can also be spread across passes (label in one, value in another), so parse the combined text as a last gap-filler.
+          parsed = P.mergeParsed(parsed, P.parseID(text, S.idType));
+          check = P.validateExtraction(S.idType, parsed.fields);
+        } catch (e) { console.warn('Extra OCR pass failed', e); }
       }
       // Nothing recognisable? The photo may be sideways or upside down — try rotating it.
       if (!P.detectType(text).best) {
