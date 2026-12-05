@@ -135,3 +135,7 @@ body:has(#loginScreen.active) .screen.active { padding-top: 0; }
 .tb-btn.stock-out .badge { background: var(--alert-out); }
 tbody tr.inv-row-low:hover td { background: color-mix(in srgb, var(--alert-low) 22%, var(--panel)); }
 tbody tr.inv-row-out:hover td { background: color-mix(in srgb, var(--alert-out) 22%, var(--panel)); }
+
+/* Fix: product names on POS cards must always show. styles.css gives .prod-name flex:1,
+   which lets the card squeeze the name to a sliver — never shrink it below its text. */
+.prod-name { flex: 1 0 auto; min-height: 1.25em; }
