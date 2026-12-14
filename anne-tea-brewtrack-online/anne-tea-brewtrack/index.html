@@ -32,7 +32,7 @@
 <symbol id="i-cash" viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="12" rx="2"/><circle cx="12" cy="12" r="2"/><path d="M6 12h.01M18 12h.01"/></symbol>
 <symbol id="i-phone" viewBox="0 0 24 24"><rect x="5" y="2" width="14" height="20" rx="2"/><path d="M12 18h.01"/></symbol>
 <symbol id="i-receipt" viewBox="0 0 24 24"><path d="M4 2v20l2-1 2 1 2-1 2 1 2-1 2 1 2-1 2 1V2l-2 1-2-1-2 1-2-1-2 1-2-1-2 1Z"/><path d="M16 8h-6a2 2 0 1 0 0 4h4a2 2 0 1 1 0 4H8M12 17.5v-11"/></symbol>
-<symbol id="i-undo" viewBox="0 0 24 24"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></symbol>
+<symbol id="i-undo" viewBox="0 0 24 24"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></symbol><symbol id="i-return" viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-3"/></symbol>
 <symbol id="i-alert" viewBox="0 0 24 24"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3ZM12 9v4M12 17h.01"/></symbol>
 <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
 <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></symbol>
@@ -88,7 +88,7 @@
       </div>
       <div class="clock" id="clock"></div>
       <div class="top-actions">
-        <button class="tb-btn" data-undo-btn disabled onclick="undoLast()" title="Undo last action (Ctrl+Z)"><svg class="ic " aria-hidden="true"><use href="#i-undo"/></svg><span class="lbl">Undo</span></button><button class="tb-btn " id="btnDashboard" data-dashboard-btn hidden onclick="openDashboard()" title="Dashboard"><svg class="ic " aria-hidden="true"><use href="#i-dash"/></svg><span class="lbl">Dashboard</span></button><button class="tb-btn " id="btnMgmt" onclick="openManagement()" title="Manage"><svg class="ic " aria-hidden="true"><use href="#i-manage"/></svg><span class="lbl">Manage</span></button><button class="tb-btn " id="btnStock" data-stock-btn onclick="openInventory()" title="Inventory"><svg class="ic " aria-hidden="true"><use href="#i-stock"/></svg><span class="lbl">Inventory</span></button><button class="tb-btn "  onclick="openSalesHistory()" title="History"><svg class="ic " aria-hidden="true"><use href="#i-history"/></svg><span class="lbl">History</span></button><button class="tb-btn "  onclick="openTodayPage()" title="Today"><svg class="ic " aria-hidden="true"><use href="#i-today"/></svg><span class="lbl">Today</span></button><button class="tb-btn icon theme-btn" onclick="toggleTheme()" title="Toggle light/dark mode" aria-label="Toggle light or dark mode"><svg class="ic ic-sun" aria-hidden="true"><use href="#i-sun"/></svg><svg class="ic ic-moon" aria-hidden="true"><use href="#i-moon"/></svg></button><button class="tb-btn "  onclick="openMyIdentity()" title="My ID &amp; face login"><svg class="ic " aria-hidden="true"><use href="#i-info"/></svg><span class="lbl">My ID</span></button><button class="tb-btn outline"  onclick="doLogout()" title="Logout"><svg class="ic " aria-hidden="true"><use href="#i-logout"/></svg><span class="lbl">Logout</span></button>
+        <button class="tb-btn" data-undo-btn disabled onclick="undoLast()" title="Undo last action (Ctrl+Z)"><svg class="ic " aria-hidden="true"><use href="#i-undo"/></svg><span class="lbl">Undo</span></button><button class="tb-btn " id="btnDashboard" data-dashboard-btn hidden onclick="openDashboard()" title="Dashboard"><svg class="ic " aria-hidden="true"><use href="#i-dash"/></svg><span class="lbl">Dashboard</span></button><button class="tb-btn " id="btnMgmt" onclick="openManagement()" title="Manage"><svg class="ic " aria-hidden="true"><use href="#i-manage"/></svg><span class="lbl">Manage</span></button><button class="tb-btn " id="btnStock" data-stock-btn onclick="openInventory()" title="Inventory"><svg class="ic " aria-hidden="true"><use href="#i-stock"/></svg><span class="lbl">Inventory</span></button><button class="tb-btn " id="btnWasteReturn" onclick="openWasteReturn()" title="Waste / Return — customer returned a made product (remake or refund)"><svg class="ic " aria-hidden="true"><use href="#i-return"/></svg><span class="lbl">Waste/Return</span></button><button class="tb-btn "  onclick="openSalesHistory()" title="History"><svg class="ic " aria-hidden="true"><use href="#i-history"/></svg><span class="lbl">History</span></button><button class="tb-btn "  onclick="openTodayPage()" title="Today"><svg class="ic " aria-hidden="true"><use href="#i-today"/></svg><span class="lbl">Today</span></button><button class="tb-btn icon theme-btn" onclick="toggleTheme()" title="Toggle light/dark mode" aria-label="Toggle light or dark mode"><svg class="ic ic-sun" aria-hidden="true"><use href="#i-sun"/></svg><svg class="ic ic-moon" aria-hidden="true"><use href="#i-moon"/></svg></button><button class="tb-btn "  onclick="openMyIdentity()" title="My ID &amp; face login"><svg class="ic " aria-hidden="true"><use href="#i-info"/></svg><span class="lbl">My ID</span></button><button class="tb-btn outline"  onclick="doLogout()" title="Logout"><svg class="ic " aria-hidden="true"><use href="#i-logout"/></svg><span class="lbl">Logout</span></button>
       </div>
     </header>
 
@@ -173,6 +173,20 @@
           <h3 id="bestTitle">Best Sellers</h3>
           <div id="bestSellers" class="best-list"></div>
         </div>
+        <div class="card">
+          <h3 id="peakTitle">Busiest hours</h3>
+          <div id="peakHours" class="best-list"></div>
+        </div>
+        <div class="card">
+          <h3 id="wasteTitle">Waste &amp; returns</h3>
+          <div id="wasteSummary"></div>
+        </div>
+        <div class="card wide">
+          <h3 id="movementTitle">Inventory movement &amp; ending stock</h3>
+          <p class="hint-text">Per ingredient for this period: deliveries, what sales used, remakes (Waste/Return), spoiled stock, and the stock left now.</p>
+          <input class="input" type="search" id="movementSearch" placeholder="Search ingredient…" oninput="renderMovement()" style="max-width:260px;margin:6px 0" />
+          <div id="movementTable" class="table-wrap"></div>
+        </div>
         <div class="card wide">
           <h3>Recent Transactions</h3>
           <div id="recentSales" class="table-wrap"></div>
@@ -182,6 +196,69 @@
   </div>
 
   <!-- TODAY PAGE (all roles) -->
+  <!-- v14 WASTE / RETURN PAGE (all roles): customer returned a product that was already made → Remake or Refund -->
+  <div id="wasteScreen" class="screen">
+    <header class="topbar">
+      <div class="brand">
+        <img src="logo.png" alt="" class="brand-logo" />
+        <div>
+          <div class="brand-name">Waste / Return</div>
+          <div class="brand-role">Returned products · Remake or Refund</div>
+        </div>
+      </div>
+      <div class="clock" id="clockWaste"></div>
+      <div class="top-actions">
+        <button class="tb-btn" onclick="backToPOSFromWaste()" title="POS"><svg class="ic" aria-hidden="true"><use href="#i-back"/></svg><span class="lbl">POS</span></button>
+      </div>
+    </header>
+    <div class="dash-body wr-body">
+      <div class="card">
+        <h3>1. Find the receipt</h3>
+        <form class="wr-find" onsubmit="return findReturnReceipt(event)">
+          <input class="input" type="search" id="wrTin" placeholder="TIN on the receipt, e.g. 000-000-000-000123" autocomplete="off" inputmode="numeric" aria-label="TIN on the receipt" />
+          <button type="submit" class="btn-primary">Find</button>
+        </form>
+        <p class="hint-text">Type the TIN printed on the customer’s receipt. The last digits (e.g. 123) or the order number (ORD-…) also work.</p>
+        <div id="wrMatches"></div>
+      </div>
+      <div class="card" id="wrOrderCard" hidden>
+        <h3 id="wrOrderTitle">Order</h3>
+        <p class="hint-text" id="wrOrderMeta"></p>
+        <p class="wr-step">2. Which product is the customer returning?</p>
+        <div id="wrLines" class="ret-lines"></div>
+        <div id="wrForm">
+          <p class="wr-step">3. What will you do?</p>
+          <div class="wr-actions" id="wrActions">
+            <button type="button" class="wr-act on" data-act="remake" aria-pressed="true" onclick="setWrAction('remake')"><b>🔁 Remake</b><span>Make it again for free. Ingredients and cup are used again.</span></button>
+            <button type="button" class="wr-act" data-act="refund" aria-pressed="false" onclick="setWrAction('refund')"><b>💸 Refund</b><span>Give the money back. Taken off this sale.</span></button>
+          </div>
+          <div class="wr-reason">
+            <div class="field"><label for="wrReason">Reason</label>
+              <select id="wrReason"></select></div>
+            <div class="field"><label for="wrNote">Details <small>(optional, required for Other)</small></label>
+              <input type="text" id="wrNote" maxlength="120" placeholder="e.g. customer said it was too sweet" /></div>
+          </div>
+          <p class="ret-total" id="wrSummary"></p>
+          <p id="wrError" class="error-msg" hidden></p>
+          <button type="button" class="btn-primary" id="wrSave" onclick="saveWasteReturn()">Save remake</button>
+        </div>
+      </div>
+      <div class="card">
+        <div class="wr-hist-head"><h3>Waste / Return history</h3><span class="hint-text" id="wrToday"></span></div>
+        <p class="hint-text">Returned products only. Spoiled or expired ingredients are recorded in Restock → Waste.</p>
+        <div class="history-filters">
+          <input class="input" type="search" id="wrHistSearch" placeholder="Search TIN, order, product, reason…" oninput="renderWrHistory()" />
+          <select class="input" id="wrHistFilter" onchange="renderWrHistory()">
+            <option value="all">Remakes and refunds</option>
+            <option value="remake">Remakes only</option>
+            <option value="refund">Refunds only</option>
+          </select>
+        </div>
+        <div id="wrHistory" class="table-wrap"></div>
+      </div>
+    </div>
+  </div>
+
   <div id="todayScreen" class="screen">
     <header class="topbar">
       <div class="brand">
@@ -269,6 +346,12 @@
           <div class="field"><label for="restockItem">Ingredient <small>(type to search)</small></label>
             <input type="text" id="restockItem" placeholder="Type to search, e.g. pearl" autocomplete="off" />
             <p class="hint-text" id="restockCurrent"></p></div>
+          <div class="field" id="restockCountWrap" hidden><label for="restockCountIn">Count in</label>
+            <select id="restockCountIn"></select>
+            <p class="hint-text" id="restockCountHint"></p></div>
+          <div class="field" id="restockActualWrap" hidden><label for="restockActual">Actual count <small>(optional — what you really counted on the shelf)</small></label>
+            <input type="number" id="restockActual" min="0" step="0.01" inputmode="decimal" placeholder="e.g. 3200" />
+            <p class="hint-text">Fills Add or Remove for you so the system matches the real stock.</p></div>
           <div class="qty-pair">
             <div class="field qty-add"><label for="restockAddQty">Add quantity</label>
               <input type="number" id="restockAddQty" min="0" step="0.01" inputmode="decimal" placeholder="0" /></div>
@@ -287,7 +370,7 @@
       </div>
       <div id="tab-history" class="mgmt-panel">
         <div class="panel-head"><h3>Inventory changes over time</h3></div>
-        <p class="hint-text">Tracks restocks, waste, adjustments, and automatic deductions from sales.</p>
+        <p class="hint-text">Tracks restocks, spoiled stock (waste), adjustments, automatic deductions from sales, and Waste/Return remakes and refunds.</p>
         <div class="history-filters">
           <input class="input" type="text" id="stockHistoryFilter" placeholder="Search item, user, notes…" oninput="renderHistory()"  />
           <select class="input" id="stockHistoryReason" onchange="renderHistory()">
@@ -295,7 +378,8 @@
             <option value="sale">Sales only</option>
             <option value="restock">Restock only</option>
             <option value="adjustment">Adjustments</option>
-            <option value="waste">Waste</option>
+            <option value="waste">Waste (spoiled / expired stock)</option>
+            <option value="product_return">Waste/Return (remade or refunded products)</option>
             <option value="void">Voided sales</option>
           </select>
         </div>
@@ -304,6 +388,7 @@
       <div id="tab-recipes" class="mgmt-panel">
         <div class="panel-head"><h3>Recipe → Ingredient Mapping</h3></div>
         <p class="hint-text">Each product has its own recipe. Orders deduct these ingredients, and an item cannot be ordered when one runs out. Edit a recipe with “Edit recipe”.</p>
+        <p class="hint-text">Packaging: every Medium / Large / 1L drink also uses 1 cup of that size and 1 straw (Cup (Medium), Cup (Large), Cup (1 Liter), Straw in Inventory). Remove one of those items from Inventory to stop tracking it.</p>
         <input class="input" type="search" id="recipeSearch" placeholder="Search product or ingredient…" oninput="renderRecipes()" />
         <div id="recipeList" class="recipe-cards"></div>
       </div>
@@ -497,13 +582,38 @@
         </div>
         <div class="field" style="text-align:left">
           <label for="invItemUnit">Unit <small>(ml, scoop, pcs…)</small></label>
-          <input type="text" id="invItemUnit" maxlength="12" placeholder="e.g. ml" list="unitList" autocomplete="off" />
+          <input type="text" id="invItemUnit" maxlength="12" placeholder="e.g. ml" list="unitList" autocomplete="off" oninput="invAlertUi()" />
           <datalist id="unitList"><option value="ml"><option value="scoop"><option value="pcs"><option value="g"><option value="shot"><option value="sachet"><option value="tsp"><option value="portion"></datalist>
         </div>
         <div class="field" style="text-align:left">
-          <label for="invItemMin">Low-stock alert at</label>
-          <input type="number" id="invItemMin" step="0.1" min="0" placeholder="20" />
-          <p class="hint-text">Anything below 20 is always flagged as low stock. Set a higher number to be warned earlier.</p>
+          <label for="invItemBuy">Bought as <small>(how the supplier sells it — optional)</small></label>
+          <div class="buy-row">
+            <span>1</span>
+            <input type="text" id="invItemBuy" maxlength="14" placeholder="bag, box, pack…" list="buyList" autocomplete="off" oninput="invAlertUi()" />
+            <span>=</span>
+            <input type="number" id="invItemPer" step="0.01" min="0" placeholder="1000" inputmode="decimal" oninput="invAlertUi()" />
+            <span id="invItemPerUnit">ml</span>
+          </div>
+          <datalist id="buyList"><option value="bag"><option value="box"><option value="pack"><option value="sleeve"><option value="bottle"><option value="liter"><option value="kg"><option value="can"><option value="tub"></datalist>
+          <p class="hint-text">Example: tea is bought by the bag — “1 bag = 1000 ml”. Deliveries can then be typed in bags or boxes and the app converts them.</p>
+        </div>
+        <div class="field" style="text-align:left">
+          <label for="invItemAlertMode">Low-stock alert</label>
+          <div class="alert-row">
+            <select id="invItemAlertMode" onchange="invAlertUi()">
+              <option value="qty">when stock is below an amount</option>
+              <option value="pct">when stock is below a % of full stock</option>
+              <option value="cups">when only a few cups / servings are left</option>
+            </select>
+            <input type="number" id="invItemMin" step="0.1" min="0" placeholder="20" inputmode="decimal" oninput="invAlertUi()" />
+            <span id="invItemAlertSuffix"></span>
+          </div>
+          <div class="alert-row" id="invItemFullWrap" hidden>
+            <label for="invItemFull" style="margin:0">Full stock level</label>
+            <input type="number" id="invItemFull" step="0.1" min="0" placeholder="e.g. 5000" inputmode="decimal" oninput="invAlertUi()" />
+            <span id="invItemFullUnit"></span>
+          </div>
+          <p class="hint-text" id="invItemAlertHint">Each item has its own alert level. Example: 100 in stock, alert at 50% → you are warned when it reaches 50.</p>
         </div>
         <p id="invItemError" class="error-msg" hidden></p>
         <div style="margin-top:14px">

@@ -136,6 +136,55 @@ body:has(#loginScreen.active) .screen.active { padding-top: 0; }
 tbody tr.inv-row-low:hover td { background: color-mix(in srgb, var(--alert-low) 22%, var(--panel)); }
 tbody tr.inv-row-out:hover td { background: color-mix(in srgb, var(--alert-out) 22%, var(--panel)); }
 
-/* Fix: product names on POS cards must always show. styles.css gives .prod-name flex:1,
-   which lets the card squeeze the name to a sliver — never shrink it below its text. */
-.prod-name { flex: 1 0 auto; min-height: 1.25em; }
+/* ===== v13 — panelist changes ===== */
+.prod .left-tag { display: block; margin-top: 4px; font-size: .68rem; font-weight: 800; color: var(--alert-low, #e67e22); background: var(--alert-low-soft, rgba(230,126,34,.14)); border-radius: 6px; padding: 2px 6px; }
+.buy-row, .alert-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.buy-row input[type=text] { flex: 1 1 110px; min-width: 90px; }
+.buy-row input[type=number], .alert-row input[type=number] { flex: 0 1 110px; min-width: 80px; }
+.alert-row select { flex: 1 1 220px; min-width: 0; }
+.alert-row + .alert-row { margin-top: 8px; }
+.buy-row span, .alert-row span { color: var(--muted); font-weight: 600; }
+.inv-estimate-note { margin: 6px 0 8px; }
+td.cups-left { font-size: .82rem; color: var(--muted); white-space: nowrap; }
+.ret-lines { display: flex; flex-direction: column; gap: 8px; margin: 10px 0; text-align: left; max-height: 40vh; overflow: auto; }
+.ret-line { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--panel-2); }
+.ret-name { min-width: 0; }
+.ret-step { display: flex; align-items: center; gap: 4px; flex: none; }
+.ret-step button { width: 34px; height: 34px; border-radius: 8px; border: 1px solid var(--line-strong); background: var(--panel); color: var(--text); font-size: 1.1rem; cursor: pointer; }
+.ret-step input { width: 52px; height: 34px; text-align: center; }
+.ret-choice { border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 8px 12px 10px; margin: 8px 0; text-align: left; }
+.ret-choice legend { font-weight: 700; padding: 0 4px; }
+.ret-choice label { display: flex; gap: 8px; align-items: flex-start; margin-top: 6px; font-weight: 400; line-height: 1.35; cursor: pointer; }
+.ret-choice input { margin-top: 3px; flex: none; }
+.ret-total { font-weight: 700; margin: 8px 0 0; text-align: left; }
+.ret-badge { display: inline-block; font-size: .7rem; font-weight: 700; color: var(--warn); background: var(--accent-soft); border-radius: 6px; padding: 1px 6px; }
+.waste-kpis { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.waste-kpis div { background: var(--panel-2); border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 8px 10px; }
+.waste-kpis b { display: block; font-size: 1.15rem; }
+.waste-kpis span { font-size: .75rem; color: var(--muted); }
+.waste-row { display: flex; justify-content: space-between; gap: 10px; font-size: .85rem; padding: 4px 0; border-bottom: 1px dashed var(--line); }
+.waste-row span { min-width: 0; overflow-wrap: anywhere; }
+.waste-row b { flex: none; text-align: right; }
+table.movement td, table.movement th { white-space: nowrap; }
+
+/* ===== v14 — Waste / Return page ===== */
+.wr-body { box-sizing: border-box; width: 100%; max-width: 980px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+.wr-find { display: flex; gap: 8px; margin: 6px 0; }
+.wr-find input { flex: 1; min-width: 0; font-family: monospace; font-size: 1rem; }
+.wr-match { display: block; width: 100%; text-align: left; margin-top: 6px; padding: 10px 12px; border-radius: var(--radius-sm); border: 1px solid var(--line); background: var(--panel-2); color: var(--text); cursor: pointer; }
+.wr-match:hover { border-color: var(--green-2); }
+.wr-step { font-weight: 700; margin: 12px 0 4px; }
+.ret-lines { max-height: none; }
+.ret-line.is-done { opacity: .55; }
+.wr-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.wr-act { text-align: left; padding: 12px 14px; border-radius: var(--radius); border: 2px solid var(--line); background: var(--panel-2); color: var(--text); cursor: pointer; display: flex; flex-direction: column; gap: 4px; }
+.wr-act b { font-size: 1.05rem; }
+.wr-act span { font-size: .82rem; color: var(--muted); }
+.wr-act.on { border-color: var(--green-2); background: var(--green-soft); }
+.wr-act[data-act="refund"].on { border-color: var(--warn); background: var(--accent-soft); }
+.wr-reason { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr); gap: 10px; margin-top: 10px; }
+#wrSave { margin-top: 10px; min-width: 180px; }
+.wr-hist-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.pill.wr-remake { background: var(--green-soft); color: var(--green-2); }
+.pill.wr-refund { background: var(--accent-soft); color: var(--warn); }
+@media (max-width: 640px) { .wr-actions, .wr-reason { grid-template-columns: 1fr; } }

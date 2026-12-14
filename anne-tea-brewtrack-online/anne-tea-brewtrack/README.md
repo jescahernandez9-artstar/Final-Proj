@@ -9,6 +9,29 @@ De Chavez · Hernandez · Marasigan · BSIT SM 3102
 
 ---
 
+## v14 (Dec 2026) — Waste/Return in the POS
+
+- New **Waste/Return** button in the POS (every role, so the cashier can do it). It opens its own page:
+  1. type the **TIN printed on the receipt** (or just its last digits, or the order number) and the order shows up;
+  2. pick which product(s) the customer is returning;
+  3. choose **Remake** (make it again for free: ingredients + cup are deducted again) or **Refund** (money back: taken off the sale);
+  4. pick a reason → Save. It is recorded in the Waste/Return history on that page (filter: all / remakes / refunds).
+- Returned products are kept apart from **spoiled stock** (Restock → Waste = rotten/expired ingredients).
+- Stock History has a new filter **Waste/Return (remade or refunded products)**; the Waste filter now shows spoiled stock only.
+- Dashboard "Waste & returns" shows remakes/refunds and spoiled stock separately; the movement table has a Remakes column.
+- Replaces the v13 Return dialog in Sales History (its button now opens the Waste/Return page).
+
+## v13 (Dec 2026) — panelist suggestions
+
+- **Own low-stock alert per item** (no more flat "below 20"): alert by amount, by % of full stock, or by cups/servings left. Inventory → Edit.
+- **"Bought as" unit**: e.g. 1 bag = 1000 ml, 1 sleeve = 50 cups. Deliveries can be typed in bags/boxes and are converted automatically.
+- **Can still make**: Inventory shows how many Medium / Large / 1L cups each ingredient can still make; POS cards show "Only N left".
+- **Stock is labelled as an estimate**, and Manual adjustment has an **Actual count** box that fixes the system to the real count.
+- **Cups and straws are inventory items** (Cup (Medium), Cup (Large), Cup (1 Liter), Straw). Each drink uses 1 cup of its size + 1 straw; a size is blocked when its cups run out.
+- **Return one item** from a sale (Sales History → Return). Already made → stays deducted and is recorded as **waste**; not made → back to stock. The refund comes off the sale total. Void is only for a whole order that was not made.
+- **Dashboard**: Busiest hours (any period), Waste & returns, and Inventory movement with ending stock.
+- New server endpoint `POST /api/sales/<id>/return`; settings sync as `ingredient_meta`. See PANELIST-CHANGES.md.
+
 ## v12
 
 - Owner-only permissions cover account management, sale void and restore, product and recipe deletion, and verified ID deletion. Staff can access Restock and Stock History from Management.

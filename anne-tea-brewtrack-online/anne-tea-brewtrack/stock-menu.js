@@ -22,17 +22,43 @@ function resolveIngredient(text) {
   return Object.keys(inventory).find((n) => ingKey(n) === k) || null;
 }
 
-// Low-stock level per ingredient (saved, editable in Inventory → Edit). Falls back to MIN_STOCK.
+// Low-stock level per ingredient (saved, editable in Inventory → Edit). Falls back to MIN_STOCK (20).
 function getMinMap() { try { return JSON.parse(localStorage.getItem('at_ingredient_min') || '{}') || {}; } catch (e) { return {}; } }
-// Nothing may sit below STOCK_FLOOR (20) without being flagged: a saved level can only raise the alert, never lower it.
-const STOCK_FLOOR = 20;
-function minFor(name) { const v = getMinMap()[name]; return Math.max(STOCK_FLOOR, v != null && v >= 0 ? v : MIN_STOCK); }
-function setMinFor(name, v) { const m = getMinMap(); if (v == null || v === '' || isNaN(v)) delete m[name]; else m[name] = fmtQty(v); localStorage.setItem('at_ingredient_min', JSON.stringify(m)); }
+// v13 (panelist): each item has its OWN alert level — no more flat "everything below 20". The default for a new item is still 20.
+const STOCK_FLOOR = 20;   // default alert level only (not forced any more)
 function getUnitMap() { try { return JSON.parse(localStorage.getItem('at_ingredient_unit') || '{}') || {}; } catch (e) { return {}; } }
 function unitOf(name) { return getUnitMap()[name] || ''; }
 function setUnitFor(name, u) { const m = getUnitMap(); u = cleanName(u); if (!u) delete m[name]; else m[name] = u; localStorage.setItem('at_ingredient_unit', JSON.stringify(m)); }
+
+// v13 ingredient settings (synced with the server as "ingredient_meta"):
+//   buy / per   → how the item is BOUGHT: e.g. buy "bag", per 1000  = 1 bag gives 1000 ml.  Deliveries can be typed in bags/boxes.
+//   alert       → 'qty' (alert below an amount) | 'pct' (below a % of the full stock) | 'cups' (below N cups/servings left)
+//   alertVal    → the amount, the %, or the number of cups for that alert
+//   full        → "full stock" level, used by the % alert
+function getMetaMap() { try { return JSON.parse(localStorage.getItem('at_ingredient_meta') || '{}') || {}; } catch (e) { return {}; } }
+function saveMetaMap(m) { localStorage.setItem('at_ingredient_meta', JSON.stringify(m)); }
+function metaOf(name) { return getMetaMap()[name] || {}; }
+function setMetaFor(name, data) { const m = getMetaMap(); if (!data) delete m[name]; else m[name] = data; saveMetaMap(m); }
+function buyInfo(name) { const m = metaOf(name); return m.buy && m.per > 0 ? { label: m.buy, per: +m.per } : null; }
+const plural = (n, w) => w + (Math.abs(n) === 1 || /s$/i.test(w) ? '' : 's');
+// "4200 ml" → "4200 ml (≈ 4.2 bags)"
+function inBuyUnits(q, name) { const b = buyInfo(name); if (!b) return ''; const n = fmtQty(q / b.per); return '≈ ' + n + ' ' + plural(n, b.label); }
+function fullOf(name) { const m = metaOf(name); if (m.full > 0) return +m.full; const seed = (typeof INGREDIENT_SEED !== 'undefined' && INGREDIENT_SEED[name]) ? INGREDIENT_SEED[name].start : 0; return Math.max(seed, inventory[name] || 0); }
+function minFor(name) {
+  const m = metaOf(name);
+  if (m.alert === 'pct' && m.alertVal > 0) return fmtQty(fullOf(name) * m.alertVal / 100);
+  if (m.alert === 'cups' && m.alertVal > 0) { const pc = perCup(name); if (pc > 0) return fmtQty(m.alertVal * pc); }
+  const v = getMinMap()[name]; return v != null && v >= 0 ? +v : MIN_STOCK;
+}
+function alertText(name) {
+  const m = metaOf(name);
+  if (m.alert === 'pct' && m.alertVal > 0) return m.alertVal + '% of full (' + fmtQty(minFor(name)) + ')';
+  if (m.alert === 'cups' && m.alertVal > 0 && perCup(name) > 0) return m.alertVal + ' ' + plural(m.alertVal, 'cup') + ' left (' + fmtQty(minFor(name)) + ')';
+  return String(fmtQty(minFor(name)));
+}
+function setMinFor(name, v) { const m = getMinMap(); if (v == null || v === '' || isNaN(v)) delete m[name]; else m[name] = fmtQty(v); localStorage.setItem('at_ingredient_min', JSON.stringify(m)); }
 const withUnit = (q, name) => fmtQty(q) + (unitOf(name) ? ' ' + unitOf(name) : '');
-// Low = below the alert level (always at least 20). Out = 0 or less.
+// Low = below the item's own alert level. Out = 0 or less.
 function isLowQty(name, q) { return q < minFor(name); }
 function lowStockItems() { return Object.entries(inventory).filter(([n, q]) => isLowQty(n, q)); }
 function outOfStockItems() { return Object.entries(inventory).filter(([, q]) => q <= 0); }
@@ -109,6 +135,23 @@ function loadCatalog() {
   ['at_deleted_products', 'at_custom_products', 'at_product_expiry'].forEach((k) => localStorage.removeItem(k));
   localStorage.setItem(CATALOG_KEY, JSON.stringify(catalogSnapshot()));
 }
+// v13 first run: add cups + straws to the inventory and "bought as" units (1 liter = 1000 ml) — only once, so deleting them sticks
+function ensureV13Seed() {
+  const meta = getMetaMap(); if (meta._v13) return false;
+  Object.entries(PACKAGING_SEED).forEach(([n, b]) => {
+    const have = resolveIngredient(n);
+    if (!have) inventory[n] = 100;
+    const name = have || n;
+    if (!unitOf(name)) setUnitFor(name, 'pcs');
+    if (getMinMap()[name] == null) setMinFor(name, 20);
+    if (!meta[name]) meta[name] = Object.assign({ full: 200 }, b);
+  });
+  const seedUnit = (n) => unitOf(n) || ((typeof INGREDIENT_SEED !== 'undefined' && INGREDIENT_SEED[n]) || {}).unit;
+  Object.keys(inventory).forEach((n) => { if (!meta[n] && seedUnit(n) === 'ml') meta[n] = { buy: 'liter', per: 1000 }; });
+  meta._v13 = true; saveMetaMap(meta);
+  localStorage.setItem('at_inventory', JSON.stringify(inventory));
+  return true;
+}
 loadCatalog();
 
 function findProduct(id) { for (const [cat, list] of Object.entries(MENU)) { const p = list.find((x) => x.id === id); if (p) return Object.assign({}, p, { category: cat }); } return null; }
@@ -128,12 +171,49 @@ function recipeQty(v, size) {
   const vals = Object.values(v).map(Number).filter((x) => !isNaN(x));
   return vals.length ? Math.min(...vals) : 0;
 }
+// v13 (panelist): cups and straws are inventory too. Every drink with a size (M / L / 1L) uses 1 cup of that size + 1 straw.
+// Only items that exist in the inventory are counted, so removing "Straw" from the inventory stops tracking straws.
+const PACKAGING_BY_SIZE = { M: { 'Cup (Medium)': 1, 'Straw': 1 }, L: { 'Cup (Large)': 1, 'Straw': 1 }, XL: { 'Cup (1 Liter)': 1, 'Straw': 1 } };
+const PACKAGING_SEED = { 'Cup (Medium)': { buy: 'sleeve', per: 50 }, 'Cup (Large)': { buy: 'sleeve', per: 50 }, 'Cup (1 Liter)': { buy: 'sleeve', per: 25 }, 'Straw': { buy: 'pack', per: 100 } };
+function packagingFor(size) { return PACKAGING_BY_SIZE[size] || {}; }
+// Everything ONE order line takes out of stock: recipe (per size) + chosen add-on options + cup/straw
+function lineUsage(l) {
+  const use = {}, add = (ing, q) => { use[ing] = fmtQty((use[ing] || 0) + q); };
+  const p = findProduct(l.id); if (!p) return use;
+  Object.entries(p.recipe || {}).forEach(([ing, q]) => add(ing, recipeQty(q, l.size) * l.qty));
+  if (l.opts) Object.values(l.opts).forEach((ing) => add(ing, l.qty));   // chosen rice / dip / side: 1 each
+  Object.entries(packagingFor(l.size)).forEach(([ing, q]) => { if (inventory[ing] !== undefined) add(ing, q * l.qty); });
+  return use;
+}
 function ingredientsNeeded(lines) {
   const need = {};
-  lines.forEach((l) => { const p = findProduct(l.id); if (!p || !p.recipe) return;
-    Object.entries(p.recipe).forEach(([ing, q]) => { need[ing] = fmtQty((need[ing] || 0) + recipeQty(q, l.size) * l.qty); });
-    if (l.opts) Object.values(l.opts).forEach((ing) => { need[ing] = fmtQty((need[ing] || 0) + l.qty); }); });   // chosen rice / dip / side: 1 each
+  lines.forEach((l) => Object.entries(lineUsage(l)).forEach(([ing, q]) => { need[ing] = fmtQty((need[ing] || 0) + q); }));
   return need;
+}
+// Average amount of an ingredient that one cup/serving uses, per size: { M: 200, L: 300, XL: 600 } (REG for non-drinks)
+function usageBySize(name) {
+  const sums = {}, counts = {};
+  Object.entries(PACKAGING_BY_SIZE).forEach(([z, pk]) => { if (pk[name]) { sums[z] = pk[name]; counts[z] = 1; } });
+  if (Object.keys(sums).length) return sums;
+  getAllProductsFlat().forEach((p) => {
+    const v = p.recipe && p.recipe[name]; if (v == null) return;
+    Object.keys(p.prices || {}).forEach((z) => { const q = recipeQty(v, z); if (q > 0) { sums[z] = (sums[z] || 0) + q; counts[z] = (counts[z] || 0) + 1; } });
+  });
+  const out = {}; Object.keys(sums).forEach((z) => { out[z] = fmtQty(sums[z] / counts[z]); }); return out;
+}
+// One "cup" for the cups-left alert = a Medium cup (or the item's smallest serving when it has no Medium)
+function perCup(name) { const u = usageBySize(name); if (u.M) return u.M; const v = Object.values(u); return v.length ? Math.min(...v) : 0; }
+// "≈ 21 M · 14 L · 7 1L" — how many more cups this ingredient can still make
+function cupsLeftText(name, qty) {
+  const u = usageBySize(name), order = ['M', 'L', 'XL', 'REG'];
+  const parts = order.filter((z) => u[z] > 0).map((z) => Math.max(0, Math.floor((qty + 1e-9) / u[z])) + (z === 'REG' ? ' ' + plural(Math.floor(qty / u[z]), 'serving') : ' ' + sizeLabel(z)));
+  return parts.length ? '≈ ' + parts.join(' · ') : '—';
+}
+// How many of this product (at this size) can still be made with the current stock
+function maxMakeable(p, size) {
+  const use = lineUsage({ id: p.id, qty: 1, size, opts: null }); let n = Infinity;
+  Object.entries(use).forEach(([ing, q]) => { if (q > 0) n = Math.min(n, Math.floor(((inventory[ing] == null ? 0 : inventory[ing]) + 1e-9) / q)); });
+  return n;
 }
 function shortagesFor(lines) {
   const need = ingredientsNeeded(lines), out = [];
@@ -141,7 +221,15 @@ function shortagesFor(lines) {
   return out;
 }
 const shortageText = (list) => 'Not enough stock — ' + list.map((s) => s.ing + ' (need ' + withUnit(s.need, s.ing) + ', have ' + withUnit(s.have, s.ing) + ')').join(', ');
-function unavailableReason(p) { const s = shortagesFor([{ id: p.id, qty: 1 }]); return s.length ? shortageText(s) : ''; }
+// A product is unavailable only when NO size can be made (e.g. Medium cups ran out but Large cups are still there)
+function productShortage(p) {
+  const sizes = Object.keys(p.prices || {}); if (!sizes.length) return shortagesFor([{ id: p.id, qty: 1 }]);
+  let first = null;
+  for (const z of sizes) { const sh = shortagesFor([{ id: p.id, qty: 1, size: z }]); if (!sh.length) return []; if (!first) first = sh; }
+  return first;
+}
+function productLeft(p) { const sizes = Object.keys(p.prices || {}); return sizes.length ? Math.max(...sizes.map((z) => maxMakeable(p, z))) : maxMakeable(p); }
+function unavailableReason(p) { const s = productShortage(p); return s.length ? shortageText(s) : ''; }
 function orderLines(extra) { return order.map((i) => ({ id: i.id, qty: i.qty, size: i.size, opts: i.opts || null })).concat(extra || []); }
 // Used by payment buttons: false (and a message) when anything in the order cannot be made
 function orderStockOk() {
@@ -153,13 +241,10 @@ function orderStockOk() {
 
 function deductInventory(items) {
   items.forEach((item) => {
-    const p = findProduct(item.id); if (!p || !p.recipe) return;
-    const chosen = item.opts ? Object.values(item.opts).map((ing) => [ing, 1]) : [];
-    Object.entries(p.recipe).concat(chosen).forEach(([ing, q]) => {
+    Object.entries(lineUsage(item)).forEach(([ing, used]) => {
       if (inventory[ing] === undefined) return;
-      const used = fmtQty(recipeQty(q, item.size) * item.qty);
       inventory[ing] = Math.max(0, +(inventory[ing] - used).toFixed(2));
-      logStockChange(ing, -used, 'sale', item.qty + 'x ' + item.name + (item.size ? ' (' + item.size + ')' : ''));
+      logStockChange(ing, -used, 'sale', item.qty + 'x ' + item.name + (item.size ? ' (' + sizeLabel(item.size) + ')' : ''));
     });
   });
   saveInventory();
@@ -176,12 +261,12 @@ function renderProducts() {
       const keys = Object.keys(p.prices);
       const chips = keys.length === 1 ? '<span class="price-chip">₱' + p.prices[keys[0]] + '</span>'
         : keys.map((k) => '<span class="price-chip"><b>' + sizeLabel(k) + '</b>₱' + p.prices[k] + '</span>').join('');
-      const sh = shortagesFor([{ id: p.id, qty: 1 }]);
+      const sh = productShortage(p), left = sh.length ? 0 : productLeft(p);
       return '<button class="prod ' + (p.star ? 'star ' : '') + (sh.length ? 'oos' : '') + '" data-id="' + escH(p.id) + '" style="--h:' + hue + '" aria-label="' + escH(p.name) + (sh.length ? ' (out of stock)' : '') + '"' + (sh.length ? ' aria-disabled="true"' : '') + '>' +
         (p.star ? '<span class="prod-star">★ BEST</span>' : '') +
         '<span class="prod-avatar" aria-hidden="true">' + emoji + '</span><span class="prod-name">' + escH(p.name) + '</span>' +
         '<span class="prod-prices">' + chips + '</span>' +
-        (sh.length ? '<span class="oos-tag">Out of stock · ' + escH(sh[0].ing) + '</span>' : '') + '</button>';
+        (sh.length ? '<span class="oos-tag">Out of stock · ' + escH(sh[0].ing) + '</span>' : left <= 10 && left !== Infinity ? '<span class="left-tag" title="Based on the current stock and the recipe">Only ' + left + ' left</span>' : '') + '</button>';
     }).join('') : '<div class="empty-block" style="grid-column:1/-1"><span class="empty-ico">🍃</span>Nothing in this category yet</div>');
   grid.querySelectorAll('.prod').forEach((btn) => {
     btn.onclick = () => { btn.classList.remove('flash'); void btn.offsetWidth; btn.classList.add('flash'); selectProduct(btn.dataset.id); };
@@ -447,20 +532,22 @@ function openInventory(opts) {
   if (q) entries = entries.filter(([n]) => n.toLowerCase().includes(q));
   let html = '';
   if (outAll.length) html += '<div class="inv-low-header inv-out-header" id="invOutHeader"><svg class="ic"><use href="#i-alert"/></svg> ' + outAll.length + ' item(s) OUT OF STOCK — restock these first</div>';
-  if (lowAll.length > outAll.length) html += '<div class="inv-low-header" id="invLowHeader"><svg class="ic"><use href="#i-alert"/></svg> ' + (lowAll.length - outAll.length) + ' item(s) low on stock (below ' + STOCK_FLOOR + ' or below their alert level)</div>';
-  html += '<table><thead><tr><th>Item</th><th>Stock</th><th>Min</th><th>Expires</th><th>Status</th><th></th></tr></thead><tbody>';
+  if (lowAll.length > outAll.length) html += '<div class="inv-low-header" id="invLowHeader"><svg class="ic"><use href="#i-alert"/></svg> ' + (lowAll.length - outAll.length) + ' item(s) low on stock (below their own alert level)</div>';
+  html += '<p class="hint-text inv-estimate-note">Stock goes down automatically from the recipe of every sale, so it is an <b>estimate</b>. Count the real stock now and then and fix it with Restock → Manual adjustment → “Actual count”.</p>';
+  html += '<table><thead><tr><th>Item</th><th>Stock</th><th>Can still make</th><th>Alert at</th><th>Expires</th><th>Status</th><th></th></tr></thead><tbody>';
   entries.forEach(([name, qty]) => {
     const isLow = isLowQty(name, qty), isOut = qty <= 0, exp = expMap[name] || '', days = exp ? daysUntilExpiry(exp) : null;
     let expCell = '—';
     if (exp) expCell = days != null && days < 0 ? '<span class="prod-expired">EXPIRED</span>' : days != null && days <= 5 ? '<span class="prod-expiring">' + exp + ' (' + days + 'd)</span>' : exp;
     const status = isOut ? '<span class="pill out">Out of stock</span>' : isLow ? '<span class="pill low">Low stock</span>' : '<span class="pill ok">OK</span>';
-    const a = escH(name).replace(/&#39;/g, "\\'");
-    html += '<tr' + (isOut ? ' class="inv-row-out"' : isLow ? ' class="inv-row-low"' : '') + '><td>' + escH(name) + '</td><td>' + withUnit(qty, name) + '</td><td>' + minFor(name) + '</td><td>' + expCell + '</td><td>' + status + '</td>' +
+    const a = escH(name).replace(/&#39;/g, "\\'"), buy = inBuyUnits(qty, name);
+    html += '<tr' + (isOut ? ' class="inv-row-out"' : isLow ? ' class="inv-row-low"' : '') + '><td>' + escH(name) + '</td><td>' + escH(withUnit(qty, name)) + (buy ? '<br><small class="hint-text">' + escH(buy) + '</small>' : '') + '</td>' +
+      '<td class="cups-left">' + escH(cupsLeftText(name, qty)) + '</td><td>' + escH(alertText(name)) + '</td><td>' + expCell + '</td><td>' + status + '</td>' +
       '<td style="white-space:nowrap"><button type="button" class="link-btn" onclick="adjustFromInventory(\'' + a + '\')">Adjust</button>' +
       '<button type="button" class="link-btn" onclick="editInventoryItem(\'' + a + '\')">Edit</button>' +
       '<button type="button" class="link-btn" onclick="removeInventoryItem(\'' + a + '\')">Remove</button></td></tr>';
   });
-  if (!entries.length) html += '<tr><td colspan="6" style="text-align:center;color:var(--muted)">' + (q ? 'No ingredient matches “' + escH(q) + '”' : 'Inventory is empty — add an item') + '</td></tr>';
+  if (!entries.length) html += '<tr><td colspan="7" style="text-align:center;color:var(--muted)">' + (q ? 'No ingredient matches “' + escH(q) + '”' : 'Inventory is empty — add an item') + '</td></tr>';
   byId('invTable').innerHTML = html + '</tbody></table>';
   byId('invModal').classList.add('show');
   if (opts.focusLow) setTimeout(() => { const h = byId('invOutHeader') || byId('invLowHeader'); if (h) h.scrollIntoView({ block: 'nearest' }); }, 50);
@@ -473,12 +560,47 @@ function adjustFromInventory(name) {
   setTimeout(() => { byId('restockItem').value = name; updateRestockUi(); byId('restockAddQty').focus(); }, 30);
 }
 
+// Fill the "Bought as" + "Low-stock alert" fields of the item form
+function fillInvSettings(name) {
+  const m = name ? metaOf(name) : {}, mode = m.alert === 'pct' || m.alert === 'cups' ? m.alert : 'qty';
+  byId('invItemBuy').value = m.buy || ''; byId('invItemPer').value = m.per || '';
+  byId('invItemAlertMode').value = mode;
+  byId('invItemMin').value = mode === 'qty' ? (name ? (getMinMap()[name] != null ? getMinMap()[name] : MIN_STOCK) : '') : (m.alertVal || '');
+  byId('invItemFull').value = name ? (m.full || fullOf(name) || '') : '';
+  invAlertUi();
+}
+function invAlertUi() {
+  const unit = cleanName(byId('invItemUnit').value) || 'units', mode = byId('invItemAlertMode').value, name = byId('invItemOrig').value;
+  byId('invItemPerUnit').textContent = unit; byId('invItemFullUnit').textContent = unit;
+  byId('invItemFullWrap').hidden = mode !== 'pct';
+  byId('invItemAlertSuffix').textContent = mode === 'pct' ? '%' : mode === 'cups' ? 'cups left' : unit;
+  byId('invItemMin').placeholder = mode === 'pct' ? '25' : mode === 'cups' ? '10' : '20';
+  const v = parseFloat(byId('invItemMin').value), h = byId('invItemAlertHint');
+  if (mode === 'pct') { const full = parseFloat(byId('invItemFull').value); h.textContent = full > 0 && v > 0 ? 'You will be warned when stock is below ' + fmtQty(full * v / 100) + ' ' + unit + ' (' + v + '% of ' + full + ').' : 'Example: full stock 100, alert at 50% → you are warned when it reaches 50.'; }
+  else if (mode === 'cups') { const pc = name ? perCup(name) : 0; h.textContent = pc > 0 ? 'One Medium cup / serving uses about ' + pc + ' ' + unit + (v > 0 ? ' → alert below ' + fmtQty(v * pc) + ' ' + unit + '.' : '.') : 'Works once a recipe uses this item. Until then the default alert (' + MIN_STOCK + ') is used.'; }
+  else h.textContent = 'Each item has its own alert level — set it to what makes sense for this item.';
+}
+function readInvSettings() {
+  const mode = byId('invItemAlertMode').value, raw = byId('invItemMin').value, v = raw === '' ? null : parseFloat(raw);
+  const buy = cleanName(byId('invItemBuy').value), per = parseFloat(byId('invItemPer').value), full = parseFloat(byId('invItemFull').value);
+  if (v != null && (isNaN(v) || v < 0)) return { error: 'Enter a valid low-stock alert (0 or more).' };
+  if (mode === 'pct' && (v == null || v <= 0 || v >= 100)) return { error: 'Enter a % between 1 and 99 for the alert.' };
+  if (mode === 'pct' && !(full > 0)) return { error: 'Enter the full stock level so the % alert can be worked out.' };
+  if (mode === 'cups' && !(v > 0)) return { error: 'Enter how many cups / servings left should trigger the alert.' };
+  if (buy && !(per > 0)) return { error: 'Enter how many ' + (cleanName(byId('invItemUnit').value) || 'units') + ' are in 1 ' + buy + '.' };
+  const meta = {}; if (buy) { meta.buy = buy; meta.per = fmtQty(per); }
+  if (full > 0) meta.full = fmtQty(full);
+  if (mode !== 'qty') { meta.alert = mode; meta.alertVal = fmtQty(v); }
+  return { meta: Object.keys(meta).length ? meta : null, min: mode === 'qty' ? v : null };
+}
+
 function showAddInventoryItem() {
   byId('invItemModalTitle').textContent = 'Add inventory item';
   byId('invItemOrig').value = '';
   byId('invItemName').value = ''; byId('invItemQty').value = '0'; byId('invItemQty').readOnly = false;
   byId('invItemQtyLabel').textContent = 'Starting quantity'; byId('invItemQtyHint').textContent = 'If you start with stock, an expiration date is required.';
-  byId('invItemExpiry').value = ''; byId('invItemExpiry').min = todayStr(); byId('invItemMin').value = ''; byId('invItemUnit').value = '';
+  byId('invItemExpiry').value = ''; byId('invItemExpiry').min = todayStr(); byId('invItemUnit').value = '';
+  fillInvSettings(null);
   byId('invItemExpStar').hidden = true; byId('invItemQty').oninput = () => { byId('invItemExpStar').hidden = !(parseFloat(byId('invItemQty').value) > 0); };
   byId('invItemNameHint').textContent = '';
   byId('invItemError').hidden = true; byId('invItemModal').classList.add('show');
@@ -491,7 +613,8 @@ function editInventoryItem(name) {
   byId('invItemQtyLabel').textContent = 'Current quantity (read-only)';
   byId('invItemQtyHint').textContent = 'To change the quantity use Adjust (Restock / Manual adjustment) so the change is recorded.';
   byId('invItemExpiry').value = getIngredientExpiryMap()[name] || ''; byId('invItemExpiry').min = '';
-  byId('invItemMin').value = minFor(name); byId('invItemUnit').value = unitOf(name); byId('invItemExpStar').hidden = true; byId('invItemQty').oninput = null;
+  byId('invItemUnit').value = unitOf(name); fillInvSettings(name);
+  byId('invItemExpStar').hidden = true; byId('invItemQty').oninput = null;
   byId('invItemNameHint').textContent = '';
   byId('invItemError').hidden = true; byId('invItemModal').classList.add('show');
 }
@@ -515,6 +638,7 @@ function renameIngredient(from, to) {
   const em = getIngredientExpiryMap(); if (em[from]) { setIngredientExpiry(to, em[from]); setIngredientExpiry(from, null); }
   const mm = getMinMap(); if (mm[from] != null) { setMinFor(to, mm[from]); setMinFor(from, null); }
   const um = getUnitMap(); if (um[from]) { setUnitFor(to, um[from]); setUnitFor(from, ''); }
+  const md = getMetaMap(); if (md[from]) { md[to] = md[from]; delete md[from]; saveMetaMap(md); }
   let touched = false; getAllProductsFlat().forEach((p) => { if (p.recipe && p.recipe[from] != null) { const m = MENU[p.category].find((x) => x.id === p.id); m.recipe[to] = m.recipe[from]; delete m.recipe[from]; touched = true; } });
   getAllProductsFlat().forEach((p) => { (p.options || []).forEach((g, gi) => { if (g.choices.includes(from)) { const m = MENU[p.category].find((x) => x.id === p.id); m.options[gi].choices = g.choices.map((c) => (c === from ? to : c)); touched = true; } }); });
   if (touched) saveCatalog();
@@ -526,29 +650,28 @@ function saveInventoryItem(e) {
   const err = byId('invItemError'), bad = (m) => { err.textContent = m; err.hidden = false; return false; };
   err.hidden = true;
   const orig = byId('invItemOrig').value, name = cleanName(byId('invItemName').value);
-  const qty = parseFloat(byId('invItemQty').value), expiry = byId('invItemExpiry').value || null;
-  const minRaw = byId('invItemMin').value, min = minRaw === '' ? null : parseFloat(minRaw), unit = byId('invItemUnit').value;
+  const qty = parseFloat(byId('invItemQty').value), expiry = byId('invItemExpiry').value || null, unit = byId('invItemUnit').value;
   if (!name) return bad('Item name is required.');
-  if (min != null && (isNaN(min) || min < STOCK_FLOOR)) return bad('Low-stock alert must be ' + STOCK_FLOOR + ' or more. Anything below ' + STOCK_FLOOR + ' is always flagged as low stock.');
+  const set = readInvSettings(); if (set.error) return bad(set.error);
   const clash = resolveIngredient(name);
   if (clash && clash !== orig) return bad('“' + clash + '” already exists in the inventory' + (clash !== name ? ' (you typed “' + name + '”)' : '') + '. Use Adjust to add or remove stock instead of creating a duplicate.');
   if (!orig) {
     if (isNaN(qty) || qty < 0) return bad('Enter a valid starting quantity.');
     if (qty > 0 && !expiry) return bad('Expiration date is required when you add stock.');
     if (expiry && expiry < todayStr()) return bad('That expiration date has already passed.');
-    inventory[name] = fmtQty(qty); setIngredientExpiry(name, expiry); setMinFor(name, min); setUnitFor(name, unit); saveInventory();
+    inventory[name] = fmtQty(qty); setIngredientExpiry(name, expiry); setMinFor(name, set.min); setUnitFor(name, unit); setMetaFor(name, set.meta); saveInventory();
     if (qty > 0) logStockChange(name, qty, 'restock', 'New item added', { expiry });
     toast('“' + name + '” added to inventory', 'ok', { label: 'Undo', action: () => {
       if (usedByRecipes(name).length) { toast('“' + name + '” is now used in a recipe — remove it from Inventory instead', 'err'); return; }
-      delete inventory[name]; setIngredientExpiry(name, null); setMinFor(name, null); setUnitFor(name, ''); saveInventory(); afterInventoryChange(); } });
+      delete inventory[name]; setIngredientExpiry(name, null); setMinFor(name, null); setUnitFor(name, ''); setMetaFor(name, null); saveInventory(); afterInventoryChange(); } });
   } else {
-    const before = { name: orig, expiry: getIngredientExpiryMap()[orig] || null, min: getMinMap()[orig], unit: unitOf(orig) };
+    const before = { name: orig, expiry: getIngredientExpiryMap()[orig] || null, min: getMinMap()[orig], unit: unitOf(orig), meta: getMetaMap()[orig] || null };
     if (name !== orig) renameIngredient(orig, name);   // rename everywhere it is used
-    setIngredientExpiry(name, expiry); setMinFor(name, min); setUnitFor(name, unit); saveInventory();
+    setIngredientExpiry(name, expiry); setMinFor(name, set.min); setUnitFor(name, unit); setMetaFor(name, set.meta); saveInventory();
     toast('“' + name + '” updated', 'ok', { label: 'Undo', action: () => {
       if (!(name in inventory)) return;
       if (name !== before.name) { if (resolveIngredient(before.name) && resolveIngredient(before.name) !== name) { toast('Cannot undo — “' + before.name + '” exists again', 'err'); return; } renameIngredient(name, before.name); }
-      setIngredientExpiry(before.name, before.expiry); setMinFor(before.name, before.min); setUnitFor(before.name, before.unit); saveInventory(); afterInventoryChange(); } });
+      setIngredientExpiry(before.name, before.expiry); setMinFor(before.name, before.min); setUnitFor(before.name, before.unit); setMetaFor(before.name, before.meta); saveInventory(); afterInventoryChange(); } });
   }
   byId('invItemModal').classList.remove('show');
   afterInventoryChange(); return false;
@@ -558,11 +681,11 @@ function removeInventoryItem(name) {
   const users = usedByRecipes(name);
   const warn = users.length ? '\n\n' + users.length + ' product recipe(s) use it (' + users.slice(0, 3).map((p) => p.name).join(', ') + (users.length > 3 ? '…' : '') + '). Those products will show as out of stock until you change their recipe.' : '';
   if (!confirm('Remove “' + name + '” from inventory?' + warn)) return;
-  const prevQty = inventory[name], prevExp = getIngredientExpiryMap()[name] || null, prevMin = getMinMap()[name], prevUnit = unitOf(name);
-  delete inventory[name]; setIngredientExpiry(name, null); setMinFor(name, null); setUnitFor(name, ''); saveInventory();
+  const prevQty = inventory[name], prevExp = getIngredientExpiryMap()[name] || null, prevMin = getMinMap()[name], prevUnit = unitOf(name), prevMeta = getMetaMap()[name] || null;
+  delete inventory[name]; setIngredientExpiry(name, null); setMinFor(name, null); setUnitFor(name, ''); setMetaFor(name, null); saveInventory();
   logStockChange(name, 0, 'adjustment', 'Item removed from list');
   afterInventoryChange();
-  toast('“' + name + '” removed', 'ok', { label: 'Undo', action: () => { if (resolveIngredient(name)) { toast('“' + resolveIngredient(name) + '” already exists again', 'err'); return; } inventory[name] = prevQty; if (prevExp) setIngredientExpiry(name, prevExp); setMinFor(name, prevMin); setUnitFor(name, prevUnit); saveInventory(); logStockChange(name, 0, 'adjustment', 'Item restored (undo)'); afterInventoryChange(); } });
+  toast('“' + name + '” removed', 'ok', { label: 'Undo', action: () => { if (resolveIngredient(name)) { toast('“' + resolveIngredient(name) + '” already exists again', 'err'); return; } inventory[name] = prevQty; if (prevExp) setIngredientExpiry(name, prevExp); setMinFor(name, prevMin); setUnitFor(name, prevUnit); setMetaFor(name, prevMeta); saveInventory(); logStockChange(name, 0, 'adjustment', 'Item restored (undo)'); afterInventoryChange(); } });
 }
 
 function afterInventoryChange() {
@@ -579,12 +702,37 @@ function afterInventoryChange() {
 //   Manual adjustment   → expiration date and proof photo required
 //   Waste / spoilage    → remove only · NO expiration date
 // =====================================================================
+// v13: quantities can be typed in the base unit (ml, pcs…) or in the "bought as" unit (bag, box…) — converted here
+function restockFactor() {
+  const sel = byId('restockCountIn'), item = resolveIngredient(cleanName(byId('restockItem').value)), b = item ? buyInfo(item) : null;
+  return sel && sel.value === 'buy' && b && !byId('restockCountWrap').hidden ? b.per : 1;
+}
 function restockMode() {
   const reason = byId('restockReason').value;
-  const num = (id) => { const v = parseFloat(byId(id).value); return v > 0 ? v : 0; };
+  const f = restockFactor();
+  const num = (id) => { const v = parseFloat(byId(id).value); return v > 0 ? fmtQty(v * f) : 0; };
   const add = reason === 'waste' ? 0 : num('restockAddQty'), remove = num('restockRemoveQty');
   const delta = fmtQty(add - remove);
   return { reason, add, remove, delta, dir: delta < 0 ? 'remove' : 'add' };
+}
+// "Count in" choices for the picked item, and the Actual-count helper for manual adjustments
+function syncCountIn(real) {
+  const wrap = byId('restockCountWrap'), sel = byId('restockCountIn'), b = real ? buyInfo(real) : null, unit = real ? (unitOf(real) || 'units') : '';
+  if (!b) { wrap.hidden = true; sel._for = null; return; }
+  if (sel._for !== real) {
+    sel.innerHTML = '<option value="base">' + escH(unit) + '</option><option value="buy">' + escH(plural(2, b.label)) + ' (1 ' + escH(b.label) + ' = ' + b.per + ' ' + escH(unit) + ')</option>';
+    sel.value = byId('restockReason').value === 'restock' ? 'buy' : 'base'; sel._for = real;
+  }
+  wrap.hidden = false;
+  const f = sel.value === 'buy' ? b.per : 1, raw = parseFloat(byId('restockAddQty').value) || 0, rem = parseFloat(byId('restockRemoveQty').value) || 0;
+  byId('restockCountHint').textContent = f > 1 && (raw || rem) ? (raw ? raw + ' ' + plural(raw, b.label) + ' × ' + b.per + ' = ' + fmtQty(raw * f) + ' ' + unit : '') + (raw && rem ? ' · ' : '') + (rem ? 'remove ' + rem + ' ' + plural(rem, b.label) + ' = ' + fmtQty(rem * f) + ' ' + unit : '') : '';
+}
+function applyActualCount() {
+  const item = resolveIngredient(cleanName(byId('restockItem').value)), v = parseFloat(byId('restockActual').value);
+  if (!item || isNaN(v) || v < 0) return;
+  const f = restockFactor(), diff = fmtQty(v * f - inventory[item]);
+  byId('restockAddQty').value = diff > 0 ? fmtQty(diff / f) : ''; byId('restockRemoveQty').value = diff < 0 ? fmtQty(-diff / f) : '';
+  updateRestockUi();
 }
 function updateRestockUi() {
   const { reason, dir, add, remove, delta } = restockMode();
@@ -601,13 +749,15 @@ function updateRestockUi() {
   byId('restockHelp').textContent = { restock: 'Stock received from a supplier. Put the amount in Add quantity (use Remove for items sent back).', adjustment: 'Correct the count by hand: fill Add or Remove (or both).', waste: 'Spoiled, spilled or thrown away. Use the Remove quantity box.' }[reason];
   const typed = cleanName(byId('restockItem').value), real = resolveIngredient(typed);
   const cur = byId('restockCurrent'), prev = byId('restockPreview');
+  syncCountIn(real);
+  byId('restockActualWrap').hidden = reason !== 'adjustment' || !real;
   if (!typed) { cur.textContent = ''; prev.textContent = ''; return; }
   if (!real) { cur.innerHTML = '<span class="warn-txt">“' + escH(typed) + '” is not in the inventory.</span> <button type="button" class="link-btn" onclick="quickAddIngredient()">Add it as a new item</button>'; prev.textContent = ''; return; }
   const savedExp = getIngredientExpiryMap()[real];
-  cur.textContent = (real !== typed ? 'Saved as “' + real + '” · ' : '') + 'Now in stock: ' + withUnit(inventory[real], real) + (savedExp ? ' · expires ' + savedExp : '');
+  cur.textContent = (real !== typed ? 'Saved as “' + real + '” · ' : '') + 'Now in stock: ' + withUnit(inventory[real], real) + (inBuyUnits(inventory[real], real) ? ' (' + inBuyUnits(inventory[real], real) + ')' : '') + (savedExp ? ' · expires ' + savedExp : '');
   const expEl = byId('restockExpiry');   // manual adjustment: start from the saved date so it only needs confirming
   if (reason === 'adjustment' && savedExp && !expEl.value && expEl._filledFor !== real) { expEl.value = savedExp; expEl._filledFor = real; }
-  if (add > 0 || remove > 0) { const after = inventory[real] + delta; prev.innerHTML = escH(real) + ': <b>' + inventory[real] + '</b> → <b' + (after < 0 ? ' class="warn-txt"' : '') + '>' + fmtQty(after) + '</b>'; } else prev.textContent = '';
+  if (add > 0 || remove > 0) { const after = inventory[real] + delta; prev.innerHTML = escH(real) + ': <b>' + inventory[real] + '</b> → <b' + (after < 0 ? ' class="warn-txt"' : '') + '>' + fmtQty(after) + '</b> ' + escH(unitOf(real)) + ' (' + (delta > 0 ? '+' : '') + delta + ')'; } else prev.textContent = '';
 }
 function quickAddIngredient() { const n = cleanName(byId('restockItem').value); showAddInventoryItem(); byId('invItemName').value = n; }
 
@@ -617,6 +767,8 @@ function fillRestockSelect() {
   if (!form._wired) {
     form._wired = true;
     ['restockItem', 'restockAddQty', 'restockRemoveQty', 'restockReason', 'restockNotes'].forEach((id) => byId(id).addEventListener('input', updateRestockUi));
+    byId('restockCountIn').addEventListener('change', () => { if (byId('restockActual').value) applyActualCount(); else updateRestockUi(); });
+    byId('restockActual').addEventListener('input', applyActualCount);
     byId('restockReason').addEventListener('change', updateRestockUi);
     byId('restockExpiry').addEventListener('change', updateRestockUi);   // not 'input': refreshing mid-typing was resetting the date field
     byId('restockItem').addEventListener('change', () => { const r = resolveIngredient(byId('restockItem').value); if (r) byId('restockItem').value = r; updateRestockUi(); });
@@ -627,7 +779,7 @@ function fillRestockSelect() {
 }
 
 function clearRestockForm() {
-  const f = byId('restockForm'); f.reset(); byId('restockExpiry')._filledFor = null;
+  const f = byId('restockForm'); f.reset(); byId('restockExpiry')._filledFor = null; byId('restockCountIn')._for = null;
   if (f._picker) f._picker.clear();
   f._adjustment = null;
   const m = byId('restockMsg'); m.hidden = true; m.textContent = '';
@@ -702,7 +854,7 @@ async function submitRestock(e) {
   const logId = log.id;
   msg.textContent = item + ': ' + prev + ' → ' + inventory[item] + (dir === 'add' && expiry ? ' · expires ' + expiry : '');
   msg.className = 'msg ok'; msg.hidden = false;
-  f.reset(); byId('restockExpiry')._filledFor = null; if (f._picker) f._picker.clear(); updateRestockUi();
+  f.reset(); byId('restockExpiry')._filledFor = null; byId('restockCountIn')._for = null; if (f._picker) f._picker.clear(); updateRestockUi();
   afterInventoryChange();
   toast(item + ' ' + (delta > 0 ? '+' : '') + delta + ' saved', 'ok', { label: 'Undo', action: () => {
     if (!(item in inventory)) { toast('“' + item + '” was removed from the inventory', 'err'); return; }
@@ -1077,6 +1229,7 @@ async function voidSale(id, opts) {
   const all = getSalesList(), sale = all.find((s) => String(s.id) === String(id));
   if (!sale) { toast('Sale not found', 'err'); return; }
   if (sale.voided) { toast((sale.order_no || 'Sale') + ' is already voided', 'info'); return; }
+  if ((sale.returns || []).length) { toast((sale.order_no || 'Sale') + ' already has a remake/refund — use Waste/Return for the rest instead of Void', 'err'); return; }
   if (!opts.reopen && !confirm('Void ' + (sale.order_no || 'this sale') + ' (₱' + Number(sale.total).toFixed(2) + ')? Its ingredients go back into stock and it is left out of the sales totals.')) return;
   if (sharedMode) {
     if (!await syncSaleStatus(sale, true)) return;
@@ -1118,6 +1271,150 @@ async function unvoidSale(id, silent) {
 
 
 // =====================================================================
+// v14 WASTE / RETURN (product returns) — a made drink/food that the customer gives back.
+//   The cashier opens POS → Waste/Return, types the TIN printed on the receipt, picks the item(s) and chooses:
+//     REMAKE → make it again for free: the ingredients + cup are deducted AGAIN, no money changes hands
+//     REFUND → give the money back: the refund comes off the sale; the ingredients were already used (recorded as product waste)
+//   These are kept apart from spoiled stock (Restock → Waste), and have their own filter in Stock History.
+// =====================================================================
+const RETURN_REASONS = ['Wrong order / wrong flavor', 'Wrong sugar level or size', 'Customer complaint (taste / quality)', 'Spilled / damaged', 'Other'];
+const retAction = (r) => r.action || 'refund';   // v13 returns had no action → they were refunds
+const saleRefunds = (s) => (s.returns || []).reduce((t, r) => t + (+r.refund || 0), 0);
+function saleNet(s) { return s.voided ? 0 : fmtQty((+s.total || 0) - saleRefunds(s)); }
+function returnedQty(s, i) { return (s.returns || []).reduce((t, r) => t + (r.lines || []).filter((l) => l.i === i).reduce((a, l) => a + l.qty, 0), 0); }
+let _wrSale = null, _wrAction = 'remake';
+
+function openWasteReturn(saleId) {
+  if (typeof checkExpiry === 'function' && !checkExpiry()) return;
+  closeAllModals();
+  ['posScreen', 'dashScreen', 'mgmtScreen', 'todayScreen'].forEach((id) => { const el = byId(id); if (el) el.classList.remove('active'); });
+  byId('wasteScreen').classList.add('active');
+  const c = byId('clockWaste'); if (c) c.textContent = (byId('clock') || {}).textContent || '';
+  byId('wrError').hidden = true;
+  if (saleId != null) { const s = getSalesList().find((x) => String(x.id) === String(saleId)); if (s) { byId('wrTin').value = s.tin || s.order_no || ''; showReturnOrder(s.id); } }
+  else { byId('wrTin').value = ''; byId('wrMatches').innerHTML = ''; byId('wrOrderCard').hidden = true; _wrSale = null; setTimeout(() => byId('wrTin').focus(), 50); }
+  renderWrHistory();
+}
+function backToPOSFromWaste() { byId('wasteScreen').classList.remove('active'); byId('posScreen').classList.add('active'); }
+
+// TIN on the receipt, e.g. 000-000-000-000123. Typing only the last digits (123) or the order number (ORD-001001) also works.
+function findSalesByTin(text) {
+  const q = String(text || '').trim().toLowerCase(), digits = q.replace(/\D/g, '');
+  if (!q) return [];
+  return getSalesList().filter((s) => {
+    const tin = String(s.tin || '').replace(/\D/g, ''), ord = String(s.order_no || '').toLowerCase();
+    return (digits && tin && (tin === digits || (digits.length <= 6 && tin.endsWith(digits.padStart(6, '0'))))) || (ord && (ord === q || ord.replace(/\D/g, '') === digits && /^ord/i.test(q)));
+  }).sort((a, b) => new Date(b.time) - new Date(a.time));
+}
+function findReturnReceipt(e) {
+  if (e) e.preventDefault();
+  const found = findSalesByTin(byId('wrTin').value), box = byId('wrMatches');
+  byId('wrOrderCard').hidden = true; _wrSale = null; byId('wrError').hidden = true;
+  if (!cleanName(byId('wrTin').value)) { box.innerHTML = '<p class="warn-txt">Type the TIN printed on the receipt.</p>'; return false; }
+  if (!found.length) { box.innerHTML = '<p class="warn-txt">No receipt with that TIN. Check the number on the receipt (e.g. 000-000-000-000123).</p>'; return false; }
+  if (found.length === 1) { box.innerHTML = ''; showReturnOrder(found[0].id); return false; }
+  box.innerHTML = '<p class="hint-text">More than one receipt matches — pick one:</p>' + found.slice(0, 8).map((s) =>
+    '<button type="button" class="wr-match" onclick="showReturnOrder(' + Number(s.id) + ')"><b>' + escH(s.tin || '') + '</b> · ' + escH(s.order_no || '') + ' · ' + new Date(s.time).toLocaleString('en-PH', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) + ' · ₱' + Number(s.total).toFixed(2) + '</button>').join('');
+  return false;
+}
+function showReturnOrder(id) {
+  const sale = getSalesList().find((s) => String(s.id) === String(id)); if (!sale) return;
+  const rs = byId('wrReason'); if (!rs.options.length) rs.innerHTML = RETURN_REASONS.map((r) => '<option>' + escH(r) + '</option>').join('');
+  byId('wrMatches').innerHTML = '';
+  const card = byId('wrOrderCard'); card.hidden = false; _wrSale = sale.id;
+  byId('wrOrderTitle').textContent = (sale.order_no || 'Order') + ' · TIN ' + (sale.tin || '—');
+  byId('wrOrderMeta').textContent = new Date(sale.time).toLocaleString('en-PH', { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' }) + ' · ' + sale.method + ' · ₱' + Number(sale.total).toFixed(2) + (saleRefunds(sale) ? ' (₱' + saleRefunds(sale).toFixed(2) + ' already refunded)' : '') + ' · cashier ' + (sale.roleLabel || sale.user || '—');
+  if (sale.voided) {
+    byId('wrLines').innerHTML = '<p class="warn-txt">This sale was voided — nothing can be returned.</p>'; byId('wrForm').hidden = true; return;
+  }
+  const rows = (sale.items || []).map((it, i) => ({ it, i, left: it.qty - returnedQty(sale, i) }));
+  byId('wrForm').hidden = !rows.some((r) => r.left > 0);
+  byId('wrLines').innerHTML = rows.map(({ it, i, left }) =>
+    '<div class="ret-line' + (left > 0 ? '' : ' is-done') + '"><div class="ret-name"><b>' + escH(it.name) + '</b> <small>' + escH(it.size ? sizeLabel(it.size) : '') + (it.sugar ? ' · ' + escH(it.sugar) + '% sugar' : '') + '</small><br><small class="hint-text">₱' + Number(it.price).toFixed(2) + ' each · ' + (left > 0 ? left + ' of ' + it.qty + ' can be returned' : 'already returned') + '</small></div>' +
+    (left > 0 ? '<div class="ret-step"><button type="button" onclick="stepReturn(' + i + ',-1)" aria-label="Less">−</button><input type="number" id="retQty' + i + '" data-i="' + i + '" data-max="' + left + '" data-price="' + it.price + '" min="0" max="' + left + '" value="' + (rows.length === 1 && left === 1 ? 1 : 0) + '" oninput="updateWrSummary()" aria-label="How many ' + escH(it.name) + '" /><button type="button" onclick="stepReturn(' + i + ',1)" aria-label="More">+</button></div>' : '') + '</div>').join('');
+  setWrAction(_wrAction); byId('wrReason').value = RETURN_REASONS[0]; byId('wrNote').value = ''; byId('wrError').hidden = true;
+  updateWrSummary();
+}
+function setWrAction(a) {
+  _wrAction = a === 'refund' ? 'refund' : 'remake';
+  document.querySelectorAll('#wrActions .wr-act').forEach((b) => { const on = b.dataset.act === _wrAction; b.classList.toggle('on', on); b.setAttribute('aria-pressed', on); });
+  updateWrSummary();
+}
+function stepReturn(i, d) { const el = byId('retQty' + i); el.value = Math.min(+el.dataset.max, Math.max(0, (parseInt(el.value, 10) || 0) + d)); updateWrSummary(); }
+function wrPicked() {
+  return [...document.querySelectorAll('#wrLines input[data-i]')].map((el) => ({ i: +el.dataset.i, qty: Math.min(+el.dataset.max, Math.max(0, parseInt(el.value, 10) || 0)), price: +el.dataset.price })).filter((l) => l.qty > 0);
+}
+function updateWrSummary() {
+  const el = byId('wrSummary'); if (!el) return;
+  const picked = wrPicked(), amount = picked.reduce((t, l) => t + l.qty * l.price, 0), n = picked.reduce((t, l) => t + l.qty, 0);
+  el.textContent = !picked.length ? 'Choose how many of each item the customer is returning.'
+    : _wrAction === 'remake' ? 'Remake ' + n + ' item' + (n === 1 ? '' : 's') + ' for free — ingredients and cup are used again. No refund.'
+    : 'Refund ₱' + amount.toFixed(2) + ' to the customer — taken off this sale. The returned item is recorded as product waste.';
+  byId('wrSave').textContent = _wrAction === 'remake' ? 'Save remake' : 'Save refund';
+}
+async function saveWasteReturn() {
+  const all = getSalesList(), sale = all.find((s) => String(s.id) === String(_wrSale)), err = byId('wrError');
+  const fail = (m) => { err.textContent = m; err.hidden = false; return false; };
+  err.hidden = true;
+  if (!sale) return fail('Find the receipt first.');
+  const picked = wrPicked(); if (!picked.length) return fail('Set how many of an item the customer is returning.');
+  const action = _wrAction, reason = byId('wrReason').value, note = cleanName(byId('wrNote').value).slice(0, 120);
+  if (reason === 'Other' && !note) return fail('Type the reason (Other).');
+  const lineReq = picked.map((l) => { const it = sale.items[l.i]; return { id: it.id, qty: l.qty, size: it.size, opts: it.opts || null }; });
+  if (action === 'remake') { const sh = shortagesFor(lineReq); if (sh.length) return fail('Cannot remake — ' + shortageText(sh).replace(/^Not enough stock — /, 'not enough ') + '. Choose Refund instead or restock first.'); }
+  const lines = picked.map((l) => { const it = sale.items[l.i]; return { i: l.i, qty: l.qty, name: it.name, size: it.size || null, amount: fmtQty(l.qty * it.price) }; });
+  const usage = ingredientsNeeded(lineReq);
+  const ret = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 8), time: new Date().toISOString(), by: session ? session.username : 'user',
+    lines, action, refund: action === 'refund' ? fmtQty(lines.reduce((t, l) => t + l.amount, 0)) : 0, reason, note, usage };
+  const label = sale.order_no || 'Sale', what = lines.map((l) => l.qty + 'x ' + l.name + (l.size ? ' (' + sizeLabel(l.size) + ')' : '')).join(', ');
+  const save = byId('wrSave'); if (save.disabled) return false; save.disabled = true;
+  try {
+    if (sharedMode) {
+      const active = session;
+      try {
+        await saleWrites.get(sale.id); await finishStockWrites();
+        if (session !== active) return false;
+        await sharedWrite('/api/sales/' + sale.id + '/return', ret);
+        await pullSharedState();
+      } catch (e) { return fail(e.message); }
+    } else {
+      Object.entries(usage).forEach(([ing, q]) => {
+        if (inventory[ing] === undefined) return;
+        const why = reason + (note ? ': ' + note : '');
+        if (action === 'remake') { inventory[ing] = Math.max(0, fmtQty(inventory[ing] - q)); logStockChange(ing, -q, 'return_remake', 'Remake for ' + label + ' (' + what + ') · ' + why); }
+        else logStockChange(ing, 0, 'return_refund', 'Refunded ' + label + ' (' + what + ') · ' + why + ' — already used when sold', { wasted: q });
+      });
+      sale.returns = (sale.returns || []).concat([ret]);
+      setSalesList(all); saveInventory();
+    }
+  } finally { save.disabled = false; }
+  refreshAfterSaleChange();
+  showReturnOrder(sale.id); renderWrHistory();
+  toast(action === 'remake' ? 'Remake saved · ' + what + ' (' + label + ')' : 'Refund ₱' + ret.refund.toFixed(2) + ' saved · ' + what + ' (' + label + ')', 'ok');
+  checkLowStockNotify();
+  return false;
+}
+// Every product return, newest first (the "Waste / Return" record — separate from spoiled stock)
+function allProductReturns() {
+  const out = [];
+  getSalesList().forEach((s) => (s.returns || []).forEach((r) => (r.lines || []).forEach((l) => out.push({ s, r, l }))));
+  return out.sort((a, b) => new Date(b.r.time) - new Date(a.r.time));
+}
+function renderWrHistory() {
+  const el = byId('wrHistory'); if (!el) return;
+  const f = (byId('wrHistFilter') || {}).value || 'all', q = ((byId('wrHistSearch') || {}).value || '').trim().toLowerCase();
+  const rows = allProductReturns().filter(({ s, r, l }) => (f === 'all' || retAction(r) === f) &&
+    (!q || [s.tin, s.order_no, l.name, r.reason, r.note, r.by].join(' ').toLowerCase().includes(q)));
+  const today = allProductReturns().filter(({ r }) => new Date(r.time).toDateString() === new Date().toDateString());
+  const sum = (list, a) => list.filter((x) => retAction(x.r) === a).reduce((t, x) => t + x.l.qty, 0);
+  byId('wrToday').textContent = 'Today: ' + sum(today, 'remake') + ' remade · ' + sum(today, 'refund') + ' refunded (₱' + today.filter((x) => retAction(x.r) === 'refund').reduce((t, x) => t + (+x.l.amount || 0), 0).toFixed(2) + ')';
+  el.innerHTML = rows.length ? '<table><thead><tr><th>When</th><th>TIN / Order</th><th>Item</th><th>Qty</th><th>Action</th><th>Reason</th><th>Amount</th><th>By</th></tr></thead><tbody>' +
+    rows.slice(0, 200).map(({ s, r, l }) => '<tr><td>' + new Date(r.time).toLocaleString('en-PH', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) + '</td><td style="font-size:.8rem"><span style="font-family:monospace">' + escH(s.tin || '—') + '</span><br>' + escH(s.order_no || '') + '</td><td>' + escH(l.name) + (l.size ? ' <small>' + escH(sizeLabel(l.size)) + '</small>' : '') + '</td><td>' + l.qty + '</td><td>' +
+      (retAction(r) === 'remake' ? '<span class="pill wr-remake">Remake</span>' : '<span class="pill wr-refund">Refund</span>') + '</td><td style="font-size:.82rem;max-width:200px">' + escH((r.reason || '—') + (r.note ? ' — ' + r.note : '')) + '</td><td>' + (retAction(r) === 'refund' ? '₱' + Number(l.amount || 0).toFixed(2) : '<small class="hint-text">free</small>') + '</td><td>' + escH(r.by || '—') + '</td></tr>').join('') + '</tbody></table>'
+    : '<div class="empty-block"><span class="empty-ico">🧋</span>No ' + (f === 'all' ? 'returned products' : f + 's') + ' recorded yet</div>';
+}
+
+// =====================================================================
 // ORDER-TIME CHOICES — e.g. Java or Garlic rice, nugget dip, burger side. The pick is deducted from stock (1 each).
 // =====================================================================
 function openOptionPicker(product, size, price, sugar) {
@@ -1143,3 +1440,6 @@ function openOptionPicker(product, size, price, sugar) {
   ['sizeModal', 'sugarModal'].forEach((id) => { const x = byId(id); if (x) x.classList.remove('show'); });
   m.classList.add('show');
 }
+
+// v13: runs after every constant above exists (cups + straws, liter units — once)
+ensureV13Seed();

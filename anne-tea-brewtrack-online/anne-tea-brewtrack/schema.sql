@@ -89,6 +89,11 @@ CREATE TABLE ingredients (
   unit            VARCHAR(20)  NOT NULL DEFAULT 'pcs',  -- pcs, ml, g, packs
   current_stock   DECIMAL(10,2) NOT NULL DEFAULT 0,
   min_stock       DECIMAL(10,2) NOT NULL DEFAULT 10,
+  alert_mode      ENUM('qty','pct','cups') NOT NULL DEFAULT 'qty',   -- v13: own alert per item
+  alert_value     DECIMAL(10,2) NULL,                                 -- % or number of cups when alert_mode is pct / cups
+  full_stock      DECIMAL(10,2) NULL,                                 -- used by the % alert
+  buy_unit        VARCHAR(20)  NULL,                                  -- v13: how it is bought, e.g. bag, box, sleeve
+  units_per_buy   DECIMAL(10,2) NULL,                                 -- e.g. 1 bag = 1000 (ml)
   expiry_date     DATE         NULL,
   last_updated    DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
 ) ENGINE=InnoDB;
@@ -135,11 +140,30 @@ CREATE TABLE sale_items (
 ) ENGINE=InnoDB;
 
 -- Inventory Adjustments / Stock Logs
+-- v14 Waste/Return: a made product the customer returned. action remake = made again for free (stock deducted again);
+-- refund = money back (taken off the sale). Looked up by the TIN on the receipt.
+CREATE TABLE sale_returns (
+  id              BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  sale_id         BIGINT UNSIGNED NOT NULL,
+  sale_item_id    BIGINT UNSIGNED NOT NULL,
+  qty             INT UNSIGNED NOT NULL,
+  action          ENUM('remake','refund') NOT NULL,
+  refund_amount   DECIMAL(10,2) NOT NULL DEFAULT 0,      -- 0 for a remake
+  reason          VARCHAR(60)  NOT NULL,
+  note            VARCHAR(120) NULL,
+  user_id         INT UNSIGNED NOT NULL,
+  created_at      DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  FOREIGN KEY (sale_id)      REFERENCES sales(id),
+  FOREIGN KEY (sale_item_id) REFERENCES sale_items(id),
+  FOREIGN KEY (user_id)      REFERENCES users(id)
+) ENGINE=InnoDB;
+
 CREATE TABLE stock_logs (
   id              BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
   ingredient_id   INT UNSIGNED NOT NULL,
   change_qty      DECIMAL(10,2) NOT NULL,  -- negative = deduction
-  reason          ENUM('sale','restock','adjustment','waste','expiry') NOT NULL,
+  reason          ENUM('sale','restock','adjustment','waste','expiry','void','return_remake','return_refund') NOT NULL,
+  wasted_qty      DECIMAL(10,2) NULL,      -- v14: refunded product's ingredients (already deducted by the sale)
   reference_id    BIGINT UNSIGNED NULL,    -- sale_id if from sale
   user_id         INT UNSIGNED NOT NULL,
   notes           VARCHAR(255) NULL,

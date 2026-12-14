@@ -64,6 +64,7 @@ DEFAULT = {
     "ingredient_expiry": {},
     "ingredient_min": {},
     "ingredient_unit": {},
+    "ingredient_meta": {},
     "product_expiry": {},
     "custom_products": [],
     "verifications": []
@@ -518,6 +519,8 @@ def sale_status(sale_id):
         return error('Choose whether to void or restore the sale.', 400)
     if bool(sale.get('voided')) == voided:
         return jsonify(ok=True)
+    if voided and sale.get('returns'):
+        return error('This sale already has a remake or refund. Use Waste/Return for the rest instead of Void.', 409)
     usage = sale.get('used')
     if not isinstance(usage, dict):
         usage = body.get('usage', {})
@@ -539,6 +542,78 @@ def sale_status(sale_id):
         sale['voided'] = {'by': g.user, 'time': stamp()}
     else:
         sale.pop('voided', None)
+    merge_stock_logs(db, logs, None)
+    save_data(db)
+    return jsonify(ok=True)
+
+
+@app.route('/api/sales/<sale_id>/return', methods=['POST'])
+@locked
+def sale_return(sale_id):
+    """v14 Waste/Return: a customer returned a product that was already made.
+    action='remake' → make it again for free: ingredients + cup are deducted again (stock log 'return_remake').
+    action='refund' → money back: the refund comes off the sale's net total; ingredients were already used
+    (stock log 'return_refund' with change 0, for the record). Any signed-in cashier can do this."""
+    db = load_data()
+    sale = next((row for row in db['sales'] if str(row.get('id')) == sale_id), None)
+    if sale is None:
+        return error('Sale not found.', 404)
+    if sale.get('voided'):
+        return error('This sale is voided.', 409)
+    body = json_body()
+    ret_id, lines, usage = str(body.get('id') or '')[:40], body.get('lines'), body.get('usage')
+    if not ret_id or any(str(r.get('id')) == ret_id for r in sale.get('returns') or []):
+        return jsonify(ok=True)   # already saved (retry)
+    action = body.get('action')
+    if action not in ('remake', 'refund'):
+        return error('Choose Remake or Refund.', 400)
+    items = sale.get('items') or []
+    if not isinstance(lines, list) or not lines or not isinstance(usage, dict):
+        return error('Choose the items to return.', 400)
+    returned = {}
+    for r in sale.get('returns') or []:
+        for l in r.get('lines') or []:
+            returned[l.get('i')] = returned.get(l.get('i'), 0) + l.get('qty', 0)
+    clean, amount_total = [], 0.0
+    for l in lines:
+        i, qty = (l.get('i'), l.get('qty')) if isinstance(l, dict) else (None, None)
+        if type(i) is not int or type(qty) is not int or not 0 <= i < len(items) or qty <= 0:
+            return error('Invalid item to return.', 400)
+        if returned.get(i, 0) + qty > items[i].get('qty', 0):
+            return error('More items returned than were sold.', 409)
+        returned[i] = returned.get(i, 0) + qty
+        amount = round(qty * float(items[i].get('price') or 0), 2)
+        amount_total += amount
+        clean.append({'i': i, 'qty': qty, 'name': items[i].get('name'), 'size': items[i].get('size'), 'amount': amount})
+    if any(type(q) not in (int, float) or not math.isfinite(q) or q < 0 for q in usage.values()):
+        return error('Invalid ingredient quantities.', 400)
+    reason = str(body.get('reason') or 'Other')[:60]
+    note = str(body.get('note') or '')[:120]
+    inventory = db['inventory'] or {}
+    tracked = {item: round(qty, 2) for item, qty in usage.items() if item in inventory and qty}
+    if action == 'remake':
+        short = [item for item, qty in tracked.items() if inventory[item] + 1e-9 < qty]
+        if short:
+            return error('Cannot remake — not enough ' + ', '.join(short) + '. Choose Refund instead or restock first.', 409)
+    label = sale.get('order_no') or 'Sale'
+    what = ', '.join('%dx %s' % (l['qty'], l['name']) for l in clean)
+    why = reason + ((': ' + note) if note else '')
+    logs = []
+    for item, qty in tracked.items():
+        if action == 'remake':
+            inventory[item] = max(0, round(inventory[item] - qty, 2))
+            logs.append(stock_entry(secrets.token_hex(12), item, -qty, inventory[item], 'return_remake',
+                                    'Remake for %s (%s) · %s' % (label, what, why)))
+        else:
+            entry = stock_entry(secrets.token_hex(12), item, 0, inventory[item], 'return_refund',
+                                'Refunded %s (%s) · %s — already used when sold' % (label, what, why))
+            entry['wasted'] = qty
+            logs.append(entry)
+    sale.setdefault('returns', []).append({
+        'id': ret_id, 'time': stamp(), 'by': g.user, 'lines': clean, 'action': action,
+        'refund': round(amount_total, 2) if action == 'refund' else 0, 'reason': reason, 'note': note,
+        'usage': {k: round(v, 2) for k, v in usage.items()},
+    })
     merge_stock_logs(db, logs, None)
     save_data(db)
     return jsonify(ok=True)
@@ -731,6 +806,8 @@ def inventory_api():
             db['ingredient_min'] = body['ingredient_min']
         if isinstance(body.get('ingredient_unit'), dict):
             db['ingredient_unit'] = body['ingredient_unit']
+        if isinstance(body.get('ingredient_meta'), dict):
+            db['ingredient_meta'] = body['ingredient_meta']
         if isinstance(body.get('stock_logs'), list) or isinstance(body.get('stock_logs_removed'), list):
             manual_ids = {str(log['id']) for log in db['stock_logs'] if log.get('operation') == 'manual'}
             incoming = [log for log in (body.get('stock_logs') or [])
@@ -744,6 +821,7 @@ def inventory_api():
         "ingredient_expiry": db.get('ingredient_expiry', {}),
         "ingredient_min": db.get('ingredient_min', {}),
         "ingredient_unit": db.get('ingredient_unit', {}),
+        "ingredient_meta": db.get('ingredient_meta', {}),
         "stock_logs": db.get('stock_logs', []),
         "stock_logs_removed": db.get('stock_logs_removed', [])
     })

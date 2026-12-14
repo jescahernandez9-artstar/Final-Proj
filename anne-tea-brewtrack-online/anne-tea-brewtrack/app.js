@@ -269,11 +269,13 @@ function endSession(notice, removeStored = true) {
   order = [];
   pendingGCash = null;
   if (typeof clearUndo === 'function') clearUndo();
-  ['posScreen','dashScreen','mgmtScreen','todayScreen'].forEach(id => {
+  ['posScreen','dashScreen','mgmtScreen','todayScreen','wasteScreen'].forEach(id => {
     const el = document.getElementById(id);
     if (el) el.classList.remove('active');
   });
   document.getElementById('loginScreen').classList.add('active');
+  ['wrMatches', 'wrHistory'].forEach(id => document.getElementById(id)?.replaceChildren());
+  if (document.getElementById('wrOrderCard')) document.getElementById('wrOrderCard').hidden = true;
   document.getElementById('username').value = '';
   document.getElementById('password').value = '';
   const lb = document.getElementById('loginBtn'); if (lb) { lb.disabled = false; lb.textContent = 'Sign In'; }
@@ -315,7 +317,7 @@ const MENU = JSON.parse(JSON.stringify(CATALOG_SEED.menu));
 // Inventory
 let inventory = JSON.parse(localStorage.getItem('at_inventory') || 'null') ||
   Object.fromEntries(Object.entries(INGREDIENT_SEED).map(([n, x]) => [n, x.start]));   // demo starting stock — set real counts with Restock
-const MIN_STOCK = 20;   // default low-stock level (never below 20); each ingredient can have a higher one (Inventory → Edit)
+const MIN_STOCK = 20;   // default low-stock level for a new item; each ingredient has its own level (Inventory → Edit)
 
 function saveInventory() {
   localStorage.setItem('at_inventory', JSON.stringify(inventory));
@@ -564,6 +566,7 @@ function makeStockLog(ingredient, change, reason, notes, after, extra = {}) {
     notes: notes || '',
     expiry: extra.expiry || null,
     photo: extra.photo || null,
+    wasted: extra.wasted ? +Number(extra.wasted).toFixed(2) : undefined,   // v13: returned item thrown away (already deducted by the sale)
     user: (session && (session.username || session.name)) || 'system',
     time: new Date().toISOString()
   };
@@ -1153,7 +1156,11 @@ function renderHistory() {
   const reasonFilter = (reasonEl && reasonEl.value) || 'all';
 
   let logs = stockLogs.slice();
-  if (reasonFilter !== 'all') {
+  if (reasonFilter === 'product_return') {   // v14: remakes + refunds of returned products (kept apart from spoiled stock)
+    logs = logs.filter(l => l.reason === 'return_remake' || l.reason === 'return_refund' || (l.reason === 'waste' && l.wasted) || l.reason === 'return');
+  } else if (reasonFilter === 'waste') {
+    logs = logs.filter(l => l.reason === 'waste' && !l.wasted);
+  } else if (reasonFilter !== 'all') {
     logs = logs.filter(l => l.reason === reasonFilter);
   }
   if (filter) {
@@ -1180,8 +1187,11 @@ function renderHistory() {
       sale: 'Sale',
       restock: 'Restock',
       adjustment: 'Adjustment',
-      waste: 'Waste',
-      void: 'Sale voided'
+      waste: l.wasted ? 'Refunded product (v13)' : 'Waste (spoiled)',
+      void: 'Sale voided',
+      return: 'Returned (back to stock)',
+      return_remake: 'Remake (Waste/Return)',
+      return_refund: 'Refund (Waste/Return)'
     })[l.reason] || l.reason;
     // expiry may be on field or parsed from notes
     let exp = l.expiry || '—';
@@ -1198,7 +1208,7 @@ function renderHistory() {
     html += `<tr>
       <td>${t}</td>
       <td>${escH(l.ingredient)}</td>
-      <td style="color:${l.change > 0 ? '#7dcea0' : '#ff8a8a'};font-weight:600">${sign}${escH(l.change)}</td>
+      <td style="color:${l.change > 0 ? '#7dcea0' : '#ff8a8a'};font-weight:600">${l.wasted ? '<span title="Already deducted when the product was sold">0 (used ' + escH(l.wasted) + ')</span>' : sign + escH(l.change)}</td>
       <td>${escH(bal)}</td>
       <td>${escH(reasonLabel)}</td>
       <td style="font-size:0.8rem">${escH(exp)}</td>
@@ -1586,7 +1596,7 @@ function renderSalesHistory() {
     <th>Time</th><th>Order</th><th>TIN</th><th>Method</th><th>Total</th><th>Ref / Cash given</th><th>Change</th><th>Proof</th><th>Cashier</th><th></th>
   </tr></thead><tbody>`;
 
-  const canVoid = isOwner();
+  const canVoid = isOwner(), canReturn = true;   // v14: any cashier can open Waste/Return for a receipt
   sales.forEach((s) => {
     const t = new Date(s.time);
     const timeStr = t.toLocaleString('en-PH', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
@@ -1606,13 +1616,18 @@ function renderSalesHistory() {
       : '—';
     const voidCell = s.voided
       ? `<span class="pill low" title="Voided by ${escH(s.voided.by || '')}">Voided</span>${canVoid ? ` <button type="button" class="link-btn" onclick="unvoidSale(${Number(s.id)})">Restore</button>` : ''}`
-      : (canVoid ? `<button type="button" class="link-btn" onclick="voidSale(${Number(s.id)})">Void</button>` : '');
+      : (canReturn && (s.items || []).some((it, i) => it.qty - returnedQty(s, i) > 0) ? `<button type="button" class="link-btn" onclick="openWasteReturn(${Number(s.id)})" title="Customer returned a product: remake or refund">Waste/Return</button>` : '') +
+        (canVoid && !(s.returns || []).length ? ` <button type="button" class="link-btn" onclick="voidSale(${Number(s.id)})" title="Whole order was not made">Void</button>` : '');
+    const refunded = saleRefunds(s);
+    const totalCell = refunded > 0 && !s.voided
+      ? `<s class="hint-text">₱${Number(s.total).toFixed(2)}</s> ₱${saleNet(s).toFixed(2)}<br><small class="ret-badge" title="${escH((s.returns || []).map(r => r.lines.map(l => l.qty + 'x ' + l.name).join(', ') + ' (' + retAction(r) + ')').join(' · '))}">−₱${refunded.toFixed(2)} refunded</small>`
+      : `₱${Number(s.total).toFixed(2)}` + ((s.returns || []).some(r => retAction(r) === 'remake') ? '<br><small class="ret-badge">remade</small>' : '');
     html += `<tr${s.voided ? ' class="sale-voided"' : ''}>
       <td>${timeStr}</td>
       <td>${escH(orderNo)}</td>
       <td style="font-family:monospace;font-size:0.78rem">${escH(tinNo)}</td>
       <td>${methodPill(s.method)}</td>
-      <td>₱${Number(s.total).toFixed(2)}</td>
+      <td>${totalCell}</td>
       <td style="font-family:monospace;font-size:0.82rem">${escH(refOrCash)}</td>
       <td>${escH(changeCell)}</td>
       <td>${photoCell}</td>
@@ -1740,7 +1755,7 @@ function buildDashboard() {
   const sales = getSalesList().filter(s => !s.voided);
   const period = dashPeriod || 'day';
   const filtered = filterSalesByPeriod(sales, period);
-  const revenue = filtered.reduce((s, x) => s + (x.total || 0), 0);
+  const revenue = filtered.reduce((s, x) => s + saleNet(x), 0);   // v13: refunds of returned items are taken off
   const count = filtered.length;
   const avg = count ? revenue / count : 0;
   const lowCount = lowStockItems().length;
@@ -1768,8 +1783,9 @@ function buildDashboard() {
   if (bestTitle) bestTitle.textContent = bestLabels[period];
 
   const tally = {};
-  filtered.forEach(s => (s.items || []).forEach(i => {
-    tally[i.name] = (tally[i.name] || 0) + i.qty;
+  filtered.forEach(s => (s.items || []).forEach((i, idx) => {
+    const kept = i.qty - returnedQty(s, idx);
+    if (kept > 0) tally[i.name] = (tally[i.name] || 0) + kept;
   }));
   const ranked = Object.entries(tally).sort((a, b) => b[1] - a[1]).slice(0, 6);
   document.getElementById('bestSellers').innerHTML = ranked.length
@@ -1782,7 +1798,7 @@ function buildDashboard() {
   let table = '<table><thead><tr><th>Time</th><th>Order</th><th>TIN</th><th>Cashier</th><th>Method</th><th>Total</th></tr></thead><tbody>';
   recent.forEach(s => {
     const t = new Date(s.time).toLocaleString('en-PH', { month:'short', day:'numeric', hour: '2-digit', minute: '2-digit' });
-    table += `<tr><td>${t}</td><td>${escH(s.order_no || '—')}</td><td style="font-size:0.75rem;font-family:monospace">${escH(s.tin || '—')}</td><td>${escH(s.roleLabel || s.user || '—')}</td><td>${methodPill(s.method)}</td><td>₱${Number(s.total).toFixed(2)}</td></tr>`;
+    table += `<tr><td>${t}</td><td>${escH(s.order_no || '—')}</td><td style="font-size:0.75rem;font-family:monospace">${escH(s.tin || '—')}</td><td>${escH(s.roleLabel || s.user || '—')}</td><td>${methodPill(s.method)}</td><td>₱${saleNet(s).toFixed(2)}${saleRefunds(s) ? ' <small class="ret-badge">returned</small>' : ''}</td></tr>`;
   });
   table += '</tbody></table>';
   document.getElementById('recentSales').innerHTML = recent.length ? table : '<div class="empty-block"><span class="empty-ico">🧾</span>No transactions yet</div>';
@@ -1795,7 +1811,7 @@ function buildDashboard() {
     if (chartTitle) chartTitle.textContent = 'Sales by hour (today)';
     for (let h = 0; h < 24; h++) {
       chartLabels.push(String(h).padStart(2,'0') + ':00');
-      chartVals.push(filtered.filter(s => new Date(s.time).getHours() === h).reduce((sum, x) => sum + x.total, 0));
+      chartVals.push(filtered.filter(s => new Date(s.time).getHours() === h).reduce((sum, x) => sum + saleNet(x), 0));
     }
   } else if (period === 'week') {
     if (chartTitle) chartTitle.textContent = 'Sales (last 7 days)';
@@ -1804,23 +1820,25 @@ function buildDashboard() {
       d.setDate(d.getDate() - i);
       const key = d.toDateString();
       chartLabels.push(d.toLocaleDateString('en-PH', { weekday: 'short', day: 'numeric' }));
-      chartVals.push(sales.filter(s => new Date(s.time).toDateString() === key).reduce((sum, x) => sum + x.total, 0));
+      chartVals.push(sales.filter(s => new Date(s.time).toDateString() === key).reduce((sum, x) => sum + saleNet(x), 0));
     }
   } else if (period === 'month') {
     if (chartTitle) chartTitle.textContent = 'Sales by day (this month)';
     const daysInMonth = new Date(new Date().getFullYear(), new Date().getMonth() + 1, 0).getDate();
     for (let day = 1; day <= daysInMonth; day++) {
       chartLabels.push(String(day));
-      chartVals.push(filtered.filter(s => new Date(s.time).getDate() === day).reduce((sum, x) => sum + x.total, 0));
+      chartVals.push(filtered.filter(s => new Date(s.time).getDate() === day).reduce((sum, x) => sum + saleNet(x), 0));
     }
   } else {
     if (chartTitle) chartTitle.textContent = 'Sales by month (this year)';
     const months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
     for (let m = 0; m < 12; m++) {
       chartLabels.push(months[m]);
-      chartVals.push(filtered.filter(s => new Date(s.time).getMonth() === m).reduce((sum, x) => sum + x.total, 0));
+      chartVals.push(filtered.filter(s => new Date(s.time).getMonth() === m).reduce((sum, x) => sum + saleNet(x), 0));
     }
   }
+  buildPeakHours(filtered, period);
+  buildWasteReport(filtered, period);
 
   const ctx = document.getElementById('salesChart').getContext('2d');
   if (salesChart) salesChart.destroy();
@@ -1847,6 +1865,77 @@ function buildDashboard() {
   });
 }
 
+// ---------- v13 REPORTS: busiest hours, waste & returns, inventory movement ----------
+const PERIOD_WORDS = { day: 'today', week: 'last 7 days', month: 'this month', year: 'this year' };
+function periodStart(period) {
+  const d = new Date(); d.setHours(0, 0, 0, 0);
+  if (period === 'week') d.setDate(d.getDate() - 6);
+  else if (period === 'month') d.setDate(1);
+  else if (period === 'year') d.setMonth(0, 1);
+  return d;
+}
+function hourLabel(h) { const ap = h < 12 ? 'AM' : 'PM', x = h % 12 || 12; return x + ' ' + ap; }
+function buildPeakHours(filtered, period) {
+  const t = document.getElementById('peakTitle'); if (t) t.textContent = 'Busiest hours (' + PERIOD_WORDS[period] + ')';
+  const by = Array.from({ length: 24 }, (_, h) => ({ h, orders: 0, sales: 0 }));
+  filtered.forEach(s => { const h = new Date(s.time).getHours(); by[h].orders++; by[h].sales += saleNet(s); });
+  const ranked = by.filter(x => x.orders).sort((a, b) => b.orders - a.orders || b.sales - a.sales).slice(0, 5);
+  const days = period === 'day' ? 1 : Math.max(1, Math.ceil((Date.now() - periodStart(period)) / 864e5));
+  document.getElementById('peakHours').innerHTML = ranked.length
+    ? ranked.map((x, i) => `<div class="best-item"><div class="best-top"><span><span class="best-rank">${i + 1}</span>${hourLabel(x.h)} – ${hourLabel((x.h + 1) % 24)}</span><span class="best-qty">${x.orders} order${x.orders === 1 ? '' : 's'}${days > 1 ? ' · ' + (x.orders / days).toFixed(1) + '/day' : ''} · ₱${x.sales.toLocaleString('en-PH', { maximumFractionDigits: 0 })}</span></div><div class="best-bar"><i style="width:${Math.max(6, Math.round(x.orders / ranked[0].orders * 100))}%"></i></div></div>`).join('') +
+      '<p class="hint-text" style="margin-top:6px">Use this to plan staff and prep (brew tea, cook pearls) before the rush.</p>'
+    : '<div class="empty-block"><span class="empty-ico">⏰</span>No sales in this period</div>';
+}
+// Spoiled stock in the period = Restock → Waste (rotten / expired / spilled ingredients). Returned products are NOT counted here.
+function wasteInPeriod(period) {
+  const start = periodStart(period), waste = {};
+  stockLogs.forEach(l => { if (l.reason === 'waste' && !l.wasted && l.change < 0 && new Date(l.time) >= start) waste[l.ingredient] = (waste[l.ingredient] || 0) + -l.change; });
+  return waste;
+}
+let _movementRows = [];
+function buildWasteReport(filtered, period) {
+  const start = periodStart(period);
+  const t = document.getElementById('wasteTitle'); if (t) t.textContent = 'Waste & returns (' + PERIOD_WORDS[period] + ')';
+  const rets = []; getSalesList().forEach(s => (s.returns || []).forEach(r => { if (new Date(r.time) >= start) rets.push({ s, r }); }));
+  rets.sort((a, b) => new Date(a.r.time) - new Date(b.r.time));
+  const count = (list) => list.reduce((a, x) => a + x.r.lines.reduce((b, l) => b + l.qty, 0), 0);
+  const remakes = rets.filter(x => retAction(x.r) === 'remake'), refundsL = rets.filter(x => retAction(x.r) === 'refund');
+  const refunds = refundsL.reduce((a, x) => a + (+x.r.refund || 0), 0);
+  const waste = wasteInPeriod(period), top = Object.entries(waste).sort((a, b) => b[1] - a[1]).slice(0, 5);
+  const spoiled = stockLogs.filter(l => l.reason === 'waste' && !l.wasted && l.change < 0 && new Date(l.time) >= start).length;
+  const reasons = {}; rets.forEach(x => { const k = x.r.reason || 'Other'; reasons[k] = (reasons[k] || 0) + x.r.lines.reduce((b, l) => b + l.qty, 0); });
+  document.getElementById('wasteSummary').innerHTML =
+    '<p class="hint-text" style="margin:0 0 4px"><b>Returned products</b> (POS → Waste/Return)</p>' +
+    `<div class="waste-kpis"><div><b>${count(remakes)}</b><span>remade (free)</span></div><div><b>${count(refundsL)}</b><span>refunded · ₱${refunds.toFixed(2)}</span></div></div>` +
+    (Object.keys(reasons).length ? Object.entries(reasons).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([k, n]) => `<div class="waste-row"><span>${escH(k)}</span><b>${n}</b></div>`).join('') : '') +
+    '<p class="hint-text" style="margin:12px 0 4px"><b>Spoiled stock</b> (Restock → Waste) · ' + spoiled + ' record' + (spoiled === 1 ? '' : 's') + '</p>' +
+    (top.length ? top.map(([n, q]) => `<div class="waste-row"><span>${escH(n)}</span><b>${escH(withUnit(q, n))}</b></div>`).join('') : '<p class="hint-text">No spoiled stock in this period.</p>');
+  // movement table: delivered / used by sales / remakes / spoiled / adjusted / ending stock
+  const used = {}, delivered = {}, adjusted = {}, back = {}, remade = {};
+  filtered.forEach(s => Object.entries(saleUsage(s)).forEach(([ing, q]) => { used[ing] = (used[ing] || 0) + q; }));
+  getSalesList().forEach(s => (s.returns || []).forEach(r => { if (new Date(r.time) < start) return;
+    const bucket = r.action === 'remake' ? remade : (!r.action && r.wasted === false ? back : null);   // v13 "not made" returns went back to stock
+    if (bucket) Object.entries(r.usage || {}).forEach(([ing, q]) => { bucket[ing] = (bucket[ing] || 0) + q; }); }));
+  stockLogs.forEach(l => { if (new Date(l.time) < start) return;
+    if (l.reason === 'restock') delivered[l.ingredient] = (delivered[l.ingredient] || 0) + l.change;
+    else if (l.reason === 'adjustment') adjusted[l.ingredient] = (adjusted[l.ingredient] || 0) + l.change; });
+  const names = new Set([...Object.keys(inventory), ...Object.keys(used), ...Object.keys(waste), ...Object.keys(remade)]);
+  _movementRows = [...names].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' })).map(n => ({
+    n, delivered: fmtQty(delivered[n] || 0), used: fmtQty(Math.max(0, (used[n] || 0) - (back[n] || 0))), remade: fmtQty(remade[n] || 0), wasted: fmtQty(waste[n] || 0), adjusted: fmtQty(adjusted[n] || 0), now: inventory[n]
+  }));
+  const mt = document.getElementById('movementTitle'); if (mt) mt.textContent = 'Inventory movement & ending stock (' + PERIOD_WORDS[period] + ')';
+  renderMovement();
+}
+function renderMovement() {
+  const el = document.getElementById('movementTable'); if (!el) return;
+  const q = (document.getElementById('movementSearch')?.value || '').trim().toLowerCase();
+  const rows = _movementRows.filter(r => (!q || r.n.toLowerCase().includes(q)) && (q || r.delivered || r.used || r.remade || r.wasted || r.adjusted));
+  const f = (v, n) => v ? escH(withUnit(v, n)) : '—';
+  el.innerHTML = rows.length ? '<table class="movement"><thead><tr><th>Ingredient</th><th>Delivered (+)</th><th>Used by sales (−)</th><th>Remakes (−)</th><th>Spoiled (−)</th><th>Adjusted (±)</th><th>Ending stock (now)</th></tr></thead><tbody>' +
+    rows.map(r => `<tr><td>${escH(r.n)}</td><td>${f(r.delivered, r.n)}</td><td>${f(r.used, r.n)}</td><td>${f(r.remade, r.n)}</td><td${r.wasted ? ' class="warn-txt"' : ''}>${f(r.wasted, r.n)}</td><td>${r.adjusted ? (r.adjusted > 0 ? '+' : '') + escH(withUnit(r.adjusted, r.n)) : '—'}</td><td>${r.now == null ? '<small class="hint-text">removed</small>' : `<b>${escH(withUnit(r.now, r.n))}</b>${inBuyUnits(r.now, r.n) ? '<br><small class="hint-text">' + escH(inBuyUnits(r.now, r.n)) + '</small>' : ''}`}</td></tr>`).join('') + '</tbody></table>'
+    : '<div class="empty-block"><span class="empty-ico">📦</span>' + (q ? 'No ingredient matches' : 'No stock movement in this period') + '</div>';
+}
+
 function openTodayPage() {
   if (!checkExpiry()) return;
   document.getElementById('posScreen').classList.remove('active');
@@ -1866,9 +1955,9 @@ function backToPOSFromToday() {
 function buildTodayPage() {
   const sales = filterSalesByPeriod(getSalesList(), 'day')
     .sort((a, b) => new Date(b.time) - new Date(a.time));
-  const revenue = sales.reduce((s, x) => s + (x.total || 0), 0);
-  const cash = sales.filter(s => s.method === 'Cash').reduce((s, x) => s + x.total, 0);
-  const gcash = sales.filter(s => s.method === 'GCash').reduce((s, x) => s + x.total, 0);
+  const revenue = sales.reduce((s, x) => s + saleNet(x), 0);
+  const cash = sales.filter(s => s.method === 'Cash').reduce((s, x) => s + saleNet(x), 0);
+  const gcash = sales.filter(s => s.method === 'GCash').reduce((s, x) => s + saleNet(x), 0);
   document.getElementById('todayRevenue').textContent = '₱' + revenue.toLocaleString('en-PH', { maximumFractionDigits: 0 });
   document.getElementById('todayCount').textContent = sales.length;
   document.getElementById('todayCash').textContent = '₱' + cash.toLocaleString('en-PH', { maximumFractionDigits: 0 });
@@ -1899,7 +1988,7 @@ function buildTodayPage() {
       <td>${escH(s.order_no || '—')}</td>
       <td style="font-family:monospace;font-size:0.78rem">${escH(s.tin || '—')}</td>
       <td>${methodPill(s.method)}</td>
-      <td>₱${Number(s.total).toFixed(2)}</td>
+      <td>₱${saleNet(s).toFixed(2)}${saleRefunds(s) ? ' <small class="ret-badge">−₱' + saleRefunds(s).toFixed(2) + ' returned</small>' : ''}</td>
       <td style="font-family:monospace;font-size:0.82rem">${escH(refOrCash)}</td>
       <td>${escH(changeCell)}</td>
       <td>${photoCell}</td>
@@ -2013,6 +2102,11 @@ async function pullSharedState() {
     if (!serverMenuOld && data.ingredient_unit && typeof data.ingredient_unit === 'object') {
       localStorage.setItem('at_ingredient_unit', JSON.stringify(data.ingredient_unit));
     }
+    if (!serverMenuOld && data.ingredient_meta && typeof data.ingredient_meta === 'object') {
+      localStorage.setItem('at_ingredient_meta', JSON.stringify(data.ingredient_meta));
+    }
+    const seededNow = data.inventory && typeof ensureV13Seed === 'function' && ensureV13Seed();
+    if (seededNow) renderProducts();
     if (Array.isArray(data.verifications)) idvRecords.save(data.verifications);
     remoteIdHashes = data.verified_id_hashes || [];
     if (data.accounts) {
@@ -2020,7 +2114,7 @@ async function pullSharedState() {
       rememberFaceDevice(session.username, remoteAccounts[session.username]);
     }
     if (canManage() && (!data.catalog || (serverMenuOld && isOwner()))) await pushFullState();
-    if (!data.inventory || (serverMenuOld && isOwner())) await pushInventoryToServer();
+    if (!data.inventory || (serverMenuOld && isOwner()) || seededNow) await pushInventoryToServer();
     const el = document.getElementById('syncStatus');
     if (el) el.textContent = '✓ Shared mode — devices on this server see the same data';
   } catch (e) {
@@ -2050,6 +2144,7 @@ function pushInventoryToServer() {
     ingredient_expiry: getIngredientExpiryMap(),
     ingredient_min: getMinMap(),
     ingredient_unit: getUnitMap(),
+    ingredient_meta: getMetaMap(),
     stock_logs: logs.stock_logs,
     stock_logs_removed: logs.stock_logs_removed
   });
